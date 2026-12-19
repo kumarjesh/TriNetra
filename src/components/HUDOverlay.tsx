@@ -29,6 +29,7 @@ interface HUDOverlayProps {
   lightLuminancePercent: number;
   isAnalyzingScene: boolean;
   isReadingCurrency?: boolean;
+  isListeningVoice?: boolean;
   onToggleTheme?: () => void;
   onOpenSettings?: () => void;
   onTriggerDescribe?: () => void;
@@ -36,6 +37,10 @@ interface HUDOverlayProps {
   onToggleLightDetector?: () => void;
   onCycleFindTarget?: () => void;
   onTriggerCurrency?: () => void;
+  onTriggerVoiceCommand?: () => void;
+  onScanBarcode?: () => void;
+  onCheckColor?: () => void;
+  onTriggerSos?: () => void;
 }
 
 const MODE_LABELS: Record<VerbosityMode, string> = {
@@ -59,6 +64,7 @@ export function HUDOverlay({
   lightLuminancePercent,
   isAnalyzingScene,
   isReadingCurrency = false,
+  isListeningVoice = false,
   onToggleTheme,
   onOpenSettings,
   onTriggerDescribe,
@@ -66,6 +72,10 @@ export function HUDOverlay({
   onToggleLightDetector,
   onCycleFindTarget,
   onTriggerCurrency,
+  onTriggerVoiceCommand,
+  onScanBarcode,
+  onCheckColor,
+  onTriggerSos,
 }: HUDOverlayProps) {
   const isDark = theme === 'dark';
   const isActive = scanningState === 'ACTIVE';
@@ -156,6 +166,8 @@ export function HUDOverlay({
               <button
                 type="button"
                 onClick={onToggleTheme}
+                onTouchStart={(e) => e.stopPropagation()}
+                onTouchEnd={(e) => e.stopPropagation()}
                 className={`pointer-events-auto p-1.5 sm:px-2.5 sm:py-1 rounded-full text-xs font-bold backdrop-blur-md border shadow-sm transition-transform active:scale-95 ${
                   isDark
                     ? 'bg-slate-800/90 border-slate-700 text-amber-300 hover:bg-slate-700'
@@ -173,6 +185,8 @@ export function HUDOverlay({
               <button
                 type="button"
                 onClick={onOpenSettings}
+                onTouchStart={(e) => e.stopPropagation()}
+                onTouchEnd={(e) => e.stopPropagation()}
                 className={`pointer-events-auto p-1.5 sm:px-2.5 sm:py-1 rounded-full text-xs font-bold backdrop-blur-md border shadow-sm transition-transform active:scale-95 ${
                   isDark
                     ? 'bg-slate-800/90 border-slate-700 text-slate-200 hover:bg-slate-700'
@@ -299,11 +313,104 @@ export function HUDOverlay({
               <span>{isReadingCurrency ? 'Reading...' : 'Banknote'}</span>
             </button>
           )}
+
+          {/* Voice Command Mic Button */}
+          {onTriggerVoiceCommand && (
+            <button
+              type="button"
+              onClick={onTriggerVoiceCommand}
+              onTouchStart={(e) => e.stopPropagation()}
+              onTouchEnd={(e) => e.stopPropagation()}
+              className={`pointer-events-auto px-3 py-1.5 rounded-full text-xs font-extrabold border shadow-sm transition-all active:scale-95 flex items-center gap-1.5 ${
+                isListeningVoice
+                  ? 'bg-rose-500 text-white animate-pulse border-rose-400 font-black'
+                  : isDark
+                    ? 'bg-slate-900/90 hover:bg-slate-800 border-amber-500/40 text-amber-300'
+                    : 'bg-white/95 hover:bg-slate-50 border-blue-300 text-blue-700'
+              }`}
+              aria-label="Speak a voice command (or long-press anywhere)"
+              title="1-finger long-press anywhere to speak a voice command"
+            >
+              <span>🎙️</span>
+              <span>{isListeningVoice ? 'Listening...' : 'Voice'}</span>
+            </button>
+          )}
+
+          {/* QR / Barcode Scanner Button */}
+          {onScanBarcode && (
+            <button
+              type="button"
+              onClick={onScanBarcode}
+              onTouchStart={(e) => e.stopPropagation()}
+              onTouchEnd={(e) => e.stopPropagation()}
+              className={`pointer-events-auto px-3 py-1.5 rounded-full text-xs font-extrabold border shadow-sm transition-all active:scale-95 flex items-center gap-1.5 ${
+                isDark
+                  ? 'bg-slate-900/90 hover:bg-slate-800 border-slate-700 text-slate-200'
+                  : 'bg-white/95 hover:bg-slate-50 border-slate-300 text-slate-700'
+              }`}
+              title="Three-finger swipe up to scan QR or UPI code"
+            >
+              <span>🏷️</span>
+              <span>QR/Scan</span>
+            </button>
+          )}
+
+          {/* Color Checker Button */}
+          {onCheckColor && (
+            <button
+              type="button"
+              onClick={onCheckColor}
+              onTouchStart={(e) => e.stopPropagation()}
+              onTouchEnd={(e) => e.stopPropagation()}
+              className={`pointer-events-auto px-3 py-1.5 rounded-full text-xs font-extrabold border shadow-sm transition-all active:scale-95 flex items-center gap-1.5 ${
+                isDark
+                  ? 'bg-slate-900/90 hover:bg-slate-800 border-slate-700 text-slate-200'
+                  : 'bg-white/95 hover:bg-slate-50 border-slate-300 text-slate-700'
+              }`}
+              title="Three-finger swipe down to identify color"
+            >
+              <span>🎨</span>
+              <span>Color</span>
+            </button>
+          )}
+
+          {/* Emergency SOS Button */}
+          {onTriggerSos && (
+            <button
+              type="button"
+              onClick={onTriggerSos}
+              onTouchStart={(e) => e.stopPropagation()}
+              onTouchEnd={(e) => e.stopPropagation()}
+              className={`pointer-events-auto px-3 py-1.5 rounded-full text-xs font-extrabold border shadow-sm transition-all active:scale-95 flex items-center gap-1.5 ${
+                isDark
+                  ? 'bg-rose-950/90 hover:bg-rose-900 border-rose-500/50 text-rose-300'
+                  : 'bg-rose-50 hover:bg-rose-100 border-rose-300 text-rose-700'
+              }`}
+              aria-label="Send emergency GPS SOS location"
+              title="Share GPS location for emergency help"
+            >
+              <span>🆘</span>
+              <span>SOS</span>
+            </button>
+          )}
         </div>
       </div>
 
       {/* ─── Center Hazard Badge ─── */}
       <div className="flex flex-col items-center justify-center my-auto space-y-3">
+        {/* Listening Voice Command Indicator */}
+        {isListeningVoice && (
+          <div
+            className={`px-5 py-2 rounded-full border text-xs sm:text-sm font-bold animate-pulse backdrop-blur-md shadow-lg ${
+              isDark
+                ? 'bg-rose-950/90 border-rose-500 text-rose-200'
+                : 'bg-rose-50 border-rose-400 text-rose-900'
+            }`}
+          >
+            🎙️ Listening for Voice Command...
+          </div>
+        )}
+
         {/* Active Tool Notification Banner */}
         {isAnalyzingScene && (
           <div
@@ -483,7 +590,7 @@ export function HUDOverlay({
               isDark ? 'text-slate-400' : 'text-slate-500'
             }`}
           >
-            2-finger tap: Describe Scene · 2-finger swipe up: Read Text · 2-finger swipe down: Light Tone · 1-finger tap: Pause/Resume
+            Hold 1 finger: Voice Command · 2-finger tap: Describe Scene · Hold 2 fingers: Settings · 3-finger swipe: Language
           </p>
         </div>
       </div>

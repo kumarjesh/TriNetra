@@ -12,6 +12,7 @@ import { YoloV10Engine } from './YoloV10Engine';
 import { PerformanceMonitor } from './PerformanceMonitor';
 import { TrackingManager } from './TrackingManager';
 import { SettingsStore } from './SettingsStore';
+import { AssistiveToolsEngine } from './AssistiveToolsEngine';
 import type { RawDetection, TrackedObject } from '../types';
 
 class VisionPipelineImpl {
@@ -148,6 +149,9 @@ class VisionPipelineImpl {
       this.videoElement.videoWidth,
       this.videoElement.videoHeight
     );
+
+    // Run lightweight optical step/curb edge guard (~2 FPS internal throttling)
+    AssistiveToolsEngine.evaluateCurbGuard(this.videoElement);
 
     try {
       const confidenceThreshold = SettingsStore.get('confidenceThreshold');

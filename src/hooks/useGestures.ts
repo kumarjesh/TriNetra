@@ -37,7 +37,9 @@ export type GestureType =
   | 'two-finger-swipe-right'
   | 'three-finger-tap'
   | 'three-finger-swipe-left'
-  | 'three-finger-swipe-right';
+  | 'three-finger-swipe-right'
+  | 'three-finger-swipe-up'
+  | 'three-finger-swipe-down';
 
 interface GestureCallbacks {
   onGesture: (gesture: GestureType) => void;
@@ -244,6 +246,8 @@ export function useGestures(
         if (fingers >= 3) {
           if (isHorizontal) {
             onGesture(avgDx > 0 ? 'three-finger-swipe-right' : 'three-finger-swipe-left');
+          } else {
+            onGesture(avgDy > 0 ? 'three-finger-swipe-down' : 'three-finger-swipe-up');
           }
         } else if (fingers === 2) {
           if (isHorizontal) {

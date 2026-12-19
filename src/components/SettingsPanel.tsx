@@ -10,10 +10,25 @@ import { SettingsStore } from '../engines/SettingsStore';
 import { SpeechEngine } from '../engines/SpeechEngine';
 import { CalibrationManager, DEVICE_PRESETS } from '../engines/CalibrationManager';
 import { GeminiVisionEngine } from '../engines/GeminiVisionEngine';
+import { SarvamClient } from '../engines/SarvamClient';
+import { IndicTtsEngine } from '../engines/IndicTtsEngine';
 import { HapticsEngine } from '../engines/HapticsEngine';
 import { FIND_TARGET_OPTIONS } from '../types';
-import { SUPPORTED_LANGUAGES, PHRASES, type SupportedLanguage } from '../i18n/IndicTranslations';
-import type { AppSettings, AppTheme, FindTargetType, HapticIntensity, VerbosityMode } from '../types';
+import {
+  SUPPORTED_LANGUAGES,
+  PHRASES,
+  getPhrase,
+  localizeTargetName,
+  type SupportedLanguage,
+} from '../i18n/IndicTranslations';
+import type {
+  AppSettings,
+  AppTheme,
+  FindTargetType,
+  HapticIntensity,
+  VerbosityMode,
+  VoiceEngineMode,
+} from '../types';
 
 interface SettingsPanelProps {
   isOpen: boolean;
@@ -26,17 +41,35 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
     CalibrationManager.getCurrentPreset()
   );
   const envApiKey = (import.meta.env.VITE_GEMINI_API_KEY as string | undefined)?.trim() || '';
+  const envSarvamKey = (import.meta.env.VITE_SARVAM_API_KEY as string | undefined)?.trim() || '';
   const [apiKeyInput, setApiKeyInput] = useState<string>(() => settings.geminiApiKey || envApiKey);
+  const [sarvamKeyInput, setSarvamKeyInput] = useState<string>(() => settings.sarvamApiKey || envSarvamKey);
+  const [sosPhoneInput, setSosPhoneInput] = useState<string>(() => settings.emergencyContactPhone || '');
   const [showApiKey, setShowApiKey] = useState(false);
+  const [showSarvamKey, setShowSarvamKey] = useState(false);
   const [testingApiKey, setTestingApiKey] = useState(false);
+  const [testingSarvamKey, setTestingSarvamKey] = useState(false);
   const [apiTestResult, setApiTestResult] = useState<{ success: boolean; message: string } | null>(null);
+  const [sarvamTestResult, setSarvamTestResult] = useState<{ success: boolean; message: string } | null>(null);
+  const [cachedPhraseCount, setCachedPhraseCount] = useState(0);
+  const [sarvamProxyActive, setSarvamProxyActive] = useState(false);
+  const [downloadingPack, setDownloadingPack] = useState(false);
+  const [packProgress, setPackProgress] = useState('');
 
   useEffect(() => {
     return SettingsStore.subscribe((newSettings) => {
       setSettings(newSettings);
       setApiKeyInput(newSettings.geminiApiKey || envApiKey);
+      setSarvamKeyInput(newSettings.sarvamApiKey || envSarvamKey);
+      setSosPhoneInput(newSettings.emergencyContactPhone || '');
     });
-  }, [envApiKey]);
+  }, [envApiKey, envSarvamKey]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    void IndicTtsEngine.getCachedPhraseCount(settings.language).then(setCachedPhraseCount);
+    void SarvamClient.isServerProxyConfigured().then(setSarvamProxyActive);
+  }, [isOpen, settings.language]);
 
   if (!isOpen) return null;
 
@@ -48,16 +81,20 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
     speechConfirmation?: string
   ) => {
     SettingsStore.set({ [key]: value });
+    if (key === 'speechRate' && typeof value === 'number') {
+      SpeechEngine.setRate(value);
+    }
     if (speechConfirmation) {
       SpeechEngine.speak(speechConfirmation, 'CRITICAL_INTERRUPT');
     }
   };
 
   const handleThemeChange = (newTheme: AppTheme) => {
+    const lang = settings.language || 'hi';
     updateSetting(
       'theme',
       newTheme,
-      `Theme set to ${newTheme === 'dark' ? 'dark' : 'light'} mode`
+      getPhrase(lang, newTheme === 'dark' ? 'dark_mode' : 'light_mode')
     );
   };
 
@@ -75,13 +112,14 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
   };
 
   const handleVerbosityMode = (mode: VerbosityMode) => {
-    const names: Record<VerbosityMode, string> = {
-      FULL: 'Full audio mode',
-      VOICE_ONLY: 'Voice only mode',
-      SONAR_ONLY: 'Sonar only mode',
-      EMERGENCY_ONLY: 'Emergency only mode',
+    const lang = settings.language || 'hi';
+    const keys: Record<VerbosityMode, string> = {
+      FULL: 'mode_full',
+      VOICE_ONLY: 'mode_voice',
+      SONAR_ONLY: 'mode_sonar',
+      EMERGENCY_ONLY: 'mode_emergency',
     };
-    updateSetting('verbosityMode', mode, names[mode]);
+    updateSetting('verbosityMode', mode, getPhrase(lang, keys[mode]));
   };
 
   const handleHapticIntensity = (intensity: HapticIntensity) => {
@@ -134,7 +172,51 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
   };
 
   const handleFindTargetChange = (target: FindTargetType) => {
-    updateSetting('findTarget', target, `Target object set to ${target}`);
+    const lang = settings.language || 'hi';
+    updateSetting('findTarget', target, localizeTargetName(target, lang));
+  };
+
+  const handleSarvamKeySave = () => {
+    updateSetting('sarvamApiKey', sarvamKeyInput.trim(), 'Sarvam API key saved');
+  };
+
+  const handleTestSarvamKey = async () => {
+    setTestingSarvamKey(true);
+    setSarvamTestResult(null);
+    SpeechEngine.speak('Verifying Sarvam API key...', 'MEDIUM');
+
+    const res = await SarvamClient.testApiKey(sarvamKeyInput);
+    setTestingSarvamKey(false);
+    setSarvamTestResult(res);
+
+    if (res.success) {
+      updateSetting('sarvamApiKey', sarvamKeyInput.trim());
+      SpeechEngine.speak('Sarvam Bulbul and Saaras verified!', 'HIGH');
+    } else {
+      SpeechEngine.speak(`Sarvam check failed: ${res.message}`, 'HIGH');
+    }
+  };
+
+  const handleDownloadOfflineVoicePack = async () => {
+    if (downloadingPack) return;
+    setDownloadingPack(true);
+    setPackProgress('Downloading...');
+    SpeechEngine.speak('Downloading offline Indic voice pack from Sarvam Bulbul.', 'MEDIUM');
+
+    const res = await IndicTtsEngine.precacheOfflineVoicePack(
+      settings.language,
+      (done, total) => setPackProgress(`${done}/${total} phrases`)
+    );
+    setDownloadingPack(false);
+    setCachedPhraseCount(res.cached);
+    setPackProgress(
+      res.cached > 0
+        ? `Cached ${res.cached}/${res.total} alerts offline`
+        : 'Add Sarvam API key or proxy to cache Bulbul voices'
+    );
+    if (res.cached > 0) {
+      SpeechEngine.speak(`Cached ${res.cached} offline voice alerts.`, 'HIGH');
+    }
   };
 
   const handleReset = () => {
@@ -142,11 +224,14 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
     CalibrationManager.reset();
     setDevicePreset(CalibrationManager.getCurrentPreset());
     setApiKeyInput('');
+    setSarvamKeyInput('');
+    setSosPhoneInput('');
     SpeechEngine.speak('Settings reset to default values', 'CRITICAL_INTERRUPT');
   };
 
   const handleClose = () => {
-    SpeechEngine.speak('Settings closed', 'CRITICAL_INTERRUPT');
+    const lang = settings.language || 'hi';
+    SpeechEngine.speak(getPhrase(lang, 'settings_closed'), 'CRITICAL_INTERRUPT');
     onClose();
   };
 
@@ -504,6 +589,197 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
           </div>
         </section>
 
+        {/* Section 3b: Voice Commands & Sarvam.ai Indic Speech AI */}
+        <section
+          className={`p-4 sm:p-5 rounded-2xl border space-y-4 transition-colors ${
+            isDark
+              ? 'bg-slate-900/80 border-slate-800'
+              : 'bg-white border-slate-200 shadow-sm'
+          }`}
+        >
+          <div className="flex items-center justify-between">
+            <div>
+              <h3
+                className={`text-base sm:text-lg font-bold flex items-center gap-2 ${
+                  isDark ? 'text-amber-400' : 'text-blue-600'
+                }`}
+              >
+                <span>🎙️</span>
+                <span>Sarvam AI & Voice Commands</span>
+              </h3>
+              <p
+                className={`text-xs ${
+                  isDark ? 'text-slate-400' : 'text-slate-500'
+                }`}
+              >
+                Hands-free Indic commands (Saaras v4) & natural Bulbul v4 Flash voices.
+              </p>
+            </div>
+            <span className="text-xs px-2.5 py-1 rounded-full font-bold bg-indigo-500/10 text-indigo-400 border border-indigo-500/20">
+              Indic AI
+            </span>
+          </div>
+
+          {/* Voice Engine Selector */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between mb-1">
+              <span className="block text-xs sm:text-sm font-semibold">Voice Commands (1-Finger Hold & Headset)</span>
+              <button
+                type="button"
+                onClick={() =>
+                  updateSetting(
+                    'voiceCommandsEnabled',
+                    !settings.voiceCommandsEnabled,
+                    `Voice commands ${!settings.voiceCommandsEnabled ? 'enabled' : 'disabled'}`
+                  )
+                }
+                className={`px-3 py-1 rounded-xl font-bold text-xs border transition-colors ${
+                  settings.voiceCommandsEnabled
+                    ? isDark
+                      ? 'bg-emerald-500 text-slate-950 border-emerald-400'
+                      : 'bg-emerald-600 text-white border-emerald-600'
+                    : isDark
+                      ? 'bg-slate-950 text-slate-400 border-slate-800'
+                      : 'bg-slate-100 text-slate-500 border-slate-300'
+                }`}
+                aria-pressed={settings.voiceCommandsEnabled}
+              >
+                {settings.voiceCommandsEnabled ? 'ON' : 'OFF'}
+              </button>
+            </div>
+            <span className="block text-xs sm:text-sm font-semibold pt-1">Voice Synthesis Mode</span>
+            <div className="grid grid-cols-3 gap-2">
+              {(
+                [
+                  ['HYBRID_INDIC', 'Offline Hybrid', '<10ms Safe'],
+                  ['SARVAM_CLOUD', 'Sarvam Bulbul', 'Natural Cloud'],
+                  ['SYSTEM', 'System TTS', 'OS Default'],
+                ] as Array<[VoiceEngineMode, string, string]>
+              ).map(([mode, title, subtitle]) => {
+                const active = settings.voiceEngine === mode;
+                return (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => updateSetting('voiceEngine', mode, `Voice engine ${title}`)}
+                    className={`p-2.5 rounded-xl text-left border-2 transition-all ${
+                      active
+                        ? isDark
+                          ? 'bg-amber-400 text-slate-950 border-amber-400 font-extrabold'
+                          : 'bg-blue-600 text-white border-blue-600 font-extrabold'
+                        : isDark
+                          ? 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-700'
+                          : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-slate-300'
+                    }`}
+                    aria-pressed={active}
+                  >
+                    <span className="block text-xs font-bold">{title}</span>
+                    <span
+                      className={`block text-[10px] ${
+                        active ? (isDark ? 'text-slate-800' : 'text-blue-100') : 'text-slate-400'
+                      }`}
+                    >
+                      {subtitle}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Sarvam API Key */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <label htmlFor="sarvam-key-input" className="block text-xs sm:text-sm font-semibold">
+                Sarvam.ai API Key (Optional Boost)
+              </label>
+              {(envSarvamKey || sarvamProxyActive) && (
+                <span className="text-[11px] font-bold text-emerald-400 bg-emerald-950/70 border border-emerald-500/40 px-2 py-0.5 rounded-full">
+                  {sarvamProxyActive ? '🔒 Active via Vercel Proxy' : '⚡ Active via .env'}
+                </span>
+              )}
+            </div>
+            <div className="flex gap-2">
+              <div className="relative flex-1">
+                <input
+                  id="sarvam-key-input"
+                  type={showSarvamKey ? 'text' : 'password'}
+                  placeholder={envSarvamKey ? '•••••••• (.env configured)' : 'sk_... or optional proxy'}
+                  value={sarvamKeyInput}
+                  onChange={(e) => setSarvamKeyInput(e.target.value)}
+                  onBlur={handleSarvamKeySave}
+                  className={`w-full p-2.5 pr-10 rounded-xl border text-xs sm:text-sm font-mono focus:outline-none ${
+                    isDark
+                      ? 'bg-slate-950 border-slate-700 text-slate-200 focus:border-amber-400'
+                      : 'bg-slate-50 border-slate-300 text-slate-800 focus:border-blue-600'
+                  }`}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowSarvamKey(!showSarvamKey)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs text-slate-400 hover:text-slate-200"
+                  aria-label={showSarvamKey ? 'Hide Sarvam key' : 'Show Sarvam key'}
+                >
+                  {showSarvamKey ? '🙈' : '👁️'}
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={handleTestSarvamKey}
+                disabled={testingSarvamKey || !sarvamKeyInput.trim()}
+                className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold border transition-colors ${
+                  testingSarvamKey
+                    ? 'opacity-50 cursor-wait'
+                    : isDark
+                      ? 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-amber-300'
+                      : 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-blue-700'
+                }`}
+              >
+                {testingSarvamKey ? 'Testing...' : 'Test Key'}
+              </button>
+            </div>
+            {sarvamTestResult && (
+              <p
+                className={`text-xs font-medium ${
+                  sarvamTestResult.success ? 'text-emerald-500' : 'text-rose-500'
+                }`}
+              >
+                {sarvamTestResult.message}
+              </p>
+            )}
+          </div>
+
+          {/* Pre-Cache Offline Indic Bulbul Voice Pack */}
+          <div
+            className={`pt-2 border-t flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
+              isDark ? 'border-slate-800' : 'border-slate-200'
+            }`}
+          >
+            <div>
+              <span className="font-bold text-xs sm:text-sm block">
+                Offline Bulbul Voice Cache ({cachedPhraseCount} cached)
+              </span>
+              <span className={`text-[11px] ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                {packProgress || 'Save essential collision warnings locally for zero-internet safety.'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={handleDownloadOfflineVoicePack}
+              disabled={downloadingPack}
+              className={`px-3.5 py-2 rounded-xl text-xs font-extrabold border transition-colors shrink-0 ${
+                downloadingPack
+                  ? 'opacity-50 cursor-wait'
+                  : isDark
+                    ? 'bg-emerald-950/70 hover:bg-emerald-900 border-emerald-500/40 text-emerald-300'
+                    : 'bg-emerald-50 hover:bg-emerald-100 border-emerald-300 text-emerald-800'
+              }`}
+            >
+              {downloadingPack ? 'Caching...' : '⬇️ Cache Offline Pack'}
+            </button>
+          </div>
+        </section>
+
         {/* Section 4: Feedback Mode */}
         <section
           className={`p-4 sm:p-5 rounded-2xl border transition-colors ${
@@ -579,16 +855,16 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
           <input
             id="speech-rate-slider"
             type="range"
-            min="0.8"
-            max="1.4"
+            min="0.6"
+            max="1.8"
             step="0.1"
             value={settings.speechRate}
             onChange={handleSpeechRateChange}
             className={`w-full h-3 rounded-lg appearance-none cursor-pointer ${
               isDark ? 'bg-slate-800' : 'bg-slate-200'
             }`}
-            aria-valuemin={0.8}
-            aria-valuemax={1.4}
+            aria-valuemin={0.6}
+            aria-valuemax={1.8}
             aria-valuenow={settings.speechRate}
             aria-valuetext={`${settings.speechRate.toFixed(1)} times speed`}
           />
@@ -597,9 +873,9 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
               isDark ? 'text-slate-400' : 'text-slate-500'
             }`}
           >
-            <span>0.8x (Slower)</span>
+            <span>0.6x (Slower)</span>
             <span>1.1x (Standard)</span>
-            <span>1.4x (Fast)</span>
+            <span>1.8x (Very Fast)</span>
           </div>
         </section>
 
@@ -774,6 +1050,74 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
             >
               {settings.showDebugOverlay ? 'ON' : 'OFF'}
             </button>
+          </div>
+
+          {/* Curb / Step Drop-Off Guard Toggle */}
+          <div
+            className={`pt-3 border-t flex items-center justify-between ${
+              isDark ? 'border-slate-800' : 'border-slate-200'
+            }`}
+          >
+            <div>
+              <span className="font-bold text-xs sm:text-sm block">
+                Optical Curb & Step Guard
+              </span>
+              <span
+                className={`text-[11px] ${
+                  isDark ? 'text-slate-400' : 'text-slate-500'
+                }`}
+              >
+                Advisory alert when sharp floor/step contrast is detected ahead.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                updateSetting(
+                  'curbGuardEnabled',
+                  !settings.curbGuardEnabled,
+                  getPhrase(settings.language || 'hi', !settings.curbGuardEnabled ? 'curb_guard_on' : 'curb_guard_off')
+                )
+              }
+              className={`px-3 py-1.5 rounded-xl font-bold text-xs border transition-colors ${
+                settings.curbGuardEnabled
+                  ? isDark
+                    ? 'bg-emerald-500 text-slate-950 border-emerald-400'
+                    : 'bg-emerald-600 text-white border-emerald-600'
+                  : isDark
+                    ? 'bg-slate-950 text-slate-400 border-slate-800'
+                    : 'bg-slate-100 text-slate-500 border-slate-300'
+              }`}
+              aria-pressed={settings.curbGuardEnabled}
+            >
+              {settings.curbGuardEnabled ? 'ON' : 'OFF'}
+            </button>
+          </div>
+
+          {/* Emergency SOS Contact Phone */}
+          <div className="space-y-1.5 pt-2 border-t border-slate-800/40">
+            <label htmlFor="sos-phone-input" className="block text-xs sm:text-sm font-semibold">
+              Emergency SOS Contact Number (Optional)
+            </label>
+            <input
+              id="sos-phone-input"
+              type="tel"
+              placeholder="+91 98XXXXXXXX (opens SMS with GPS link)"
+              value={sosPhoneInput}
+              onChange={(e) => setSosPhoneInput(e.target.value)}
+              onBlur={() =>
+                updateSetting(
+                  'emergencyContactPhone',
+                  sosPhoneInput.trim(),
+                  sosPhoneInput.trim() ? 'Emergency contact saved' : undefined
+                )
+              }
+              className={`w-full p-2.5 rounded-xl border text-xs sm:text-sm font-mono focus:outline-none ${
+                isDark
+                  ? 'bg-slate-950 border-slate-700 text-slate-200 focus:border-amber-400'
+                  : 'bg-slate-50 border-slate-300 text-slate-800 focus:border-blue-600'
+              }`}
+            />
           </div>
         </section>
 

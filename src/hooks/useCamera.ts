@@ -5,6 +5,8 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { SpeechEngine } from '../engines/SpeechEngine';
+import { SettingsStore } from '../engines/SettingsStore';
+import { getPhrase } from '../i18n/IndicTranslations';
 
 interface UseCameraReturn {
   videoRef: React.RefObject<HTMLVideoElement | null>;
@@ -55,13 +57,17 @@ export function useCamera(): UseCameraReturn {
       setError(errMsg);
       setIsActive(false);
 
-      // Speak error for accessibility
+      const lang = SettingsStore.get('language') || 'hi';
       if (
         err instanceof DOMException &&
         err.name === 'NotAllowedError'
       ) {
         SpeechEngine.speak(
-          'Camera permission denied. TriNetra requires camera access to detect obstacles.',
+          lang === 'hi'
+            ? 'कैमरा अनुमति अस्वीकृत। कृपया कैमरा अनुमति दें।'
+            : lang === 'kn'
+              ? 'ಕ್ಯಾಮೆರಾ ಅನುಮತಿ ನಿರಾಕರಿಸಲಾಗಿದೆ. ದಯವಿಟ್ಟು ಅನುಮತಿ ನೀಡಿ.'
+              : 'Camera permission denied. TriNetra requires camera access to detect obstacles.',
           'HIGH',
           'WARNING'
         );
@@ -70,13 +76,13 @@ export function useCamera(): UseCameraReturn {
         err.name === 'NotFoundError'
       ) {
         SpeechEngine.speak(
-          'No camera found. Please use a device with a camera.',
+          getPhrase(lang, 'camera_not_ready'),
           'HIGH',
           'WARNING'
         );
       } else {
         SpeechEngine.speak(
-          'Camera unavailable. Use your cane.',
+          getPhrase(lang, 'camera_unclear'),
           'HIGH',
           'WARNING'
         );

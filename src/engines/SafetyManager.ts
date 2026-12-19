@@ -6,6 +6,7 @@
 
 import { SpeechEngine } from './SpeechEngine';
 import { SettingsStore } from './SettingsStore';
+import { getPhrase } from '../i18n/IndicTranslations';
 
 /** How long (ms) with zero detections before warning */
 const NO_DETECTION_WARN_MS = 8000;
@@ -38,9 +39,10 @@ class SafetyManagerImpl {
     SettingsStore.set({ safetyBriefingSeen: true });
   }
 
-  /** Speak the safety briefing */
+  /** Speak the safety briefing in active language */
   speakBriefing(): void {
-    SpeechEngine.speak(SafetyManagerImpl.SAFETY_BRIEFING, 'LOW', 'BACKGROUND');
+    const lang = SettingsStore.get('language') || 'hi';
+    SpeechEngine.speak(getPhrase(lang, 'safety_briefing'), 'LOW', 'BACKGROUND');
   }
 
   /** Called each frame when detections are processed */
@@ -72,8 +74,9 @@ class SafetyManagerImpl {
   emergencyPause(): void {
     if (this.isEmergencyPaused) return;
     this.isEmergencyPaused = true;
+    const lang = SettingsStore.get('language') || 'hi';
     SpeechEngine.speak(
-      'TriNetra paused. Tap to resume.',
+      getPhrase(lang, 'emergency_pause'),
       'CRITICAL_INTERRUPT',
       'CRITICAL'
     );
@@ -103,8 +106,9 @@ class SafetyManagerImpl {
       now - this.lastDetectionTime > NO_DETECTION_WARN_MS &&
       now - this.lastLowConfidenceWarn > LOW_CONFIDENCE_COOLDOWN_MS
     ) {
+      const lang = SettingsStore.get('language') || 'hi';
       SpeechEngine.speak(
-        'Camera view unclear. Proceed with caution.',
+        getPhrase(lang, 'camera_unclear'),
         'MEDIUM',
         'WARNING'
       );

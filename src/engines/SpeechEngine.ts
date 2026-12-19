@@ -38,9 +38,13 @@ class SpeechEngineImpl {
     return true;
   }
 
-  /** Set speech rate (0.8–1.4) */
+  /** Set speech rate (0.6–1.8) */
   setRate(rate: number): void {
-    this.speechRate = Math.max(0.8, Math.min(1.4, rate));
+    this.speechRate = Math.max(0.6, Math.min(1.8, rate));
+  }
+
+  getRate(): number {
+    return this.speechRate;
   }
 
   /** Register a callback for alert log updates */
@@ -67,11 +71,12 @@ class SpeechEngineImpl {
     priority: AlertPriority = 'MEDIUM',
     proximityBand: 'CRITICAL' | 'WARNING' | 'BACKGROUND' = 'BACKGROUND'
   ): void {
-    if (!this.synth) return;
+    if (!this.synth && typeof AudioContext === 'undefined') return;
 
     if (priority === 'CRITICAL_INTERRUPT') {
-      // Cancel everything and speak NOW
-      this.synth.cancel();
+      // Cancel everything (including cached AudioBuffer playback) and speak NOW
+      this.synth?.cancel();
+      IndicTtsEngine.cancel();
       this.queue = [];
       this.speaking = false;
       this.doSpeak(text, priority, proximityBand);
@@ -120,6 +125,50 @@ class SpeechEngineImpl {
     this.speaking = false;
   }
 
+  /**
+   * Speak a critical message and await completion (used before opening microphone).
+   */
+  speakAndWait(
+    text: string,
+    priority: AlertPriority = 'CRITICAL_INTERRUPT'
+  ): Promise<void> {
+    return new Promise((resolve) => {
+      this.synth?.cancel();
+      IndicTtsEngine.cancel();
+      this.queue = [];
+
+      const lang = SettingsStore.get('language') || 'hi';
+      IndicTtsEngine.setLanguage(lang);
+      this.speaking = true;
+
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        this.speaking = false;
+        resolve();
+      };
+
+      // Hard timeout failsafe if Web Speech API fails to fire onend on quirky Android devices
+      const timeoutId = setTimeout(done, 4500);
+
+      IndicTtsEngine.speak(
+        text,
+        priority,
+        () => {
+          clearTimeout(timeoutId);
+          done();
+        },
+        this.speechRate
+      ).catch(() => {
+        clearTimeout(timeoutId);
+        done();
+      });
+
+      this.addToLog({ message: text, proximityBand: 'WARNING', timestamp: Date.now() });
+    });
+  }
+
   /** Internal: actually speak the text using IndicTtsEngine */
   private doSpeak(
     text: string,
@@ -131,11 +180,16 @@ class SpeechEngineImpl {
 
     this.speaking = true;
 
-    // Use IndicTtsEngine to produce high-quality localized voice output
-    IndicTtsEngine.speak(text, priority, () => {
-      this.speaking = false;
-      this.dequeue();
-    }).catch(() => {
+    // Use IndicTtsEngine to produce high-quality localized voice output at user's speechRate
+    IndicTtsEngine.speak(
+      text,
+      priority,
+      () => {
+        this.speaking = false;
+        this.dequeue();
+      },
+      this.speechRate
+    ).catch(() => {
       this.speaking = false;
       this.dequeue();
     });

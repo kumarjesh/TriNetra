@@ -6,6 +6,10 @@
 // specific target finding (doors, elevators, stairs), and currency reading.
 
 import { SettingsStore } from './SettingsStore';
+import {
+  buildGeminiLanguageInstruction,
+  getPhrase,
+} from '../i18n/IndicTranslations';
 
 export interface TargetFindResult {
   found: boolean;
@@ -16,6 +20,8 @@ export interface TargetFindResult {
 
 class GeminiVisionEngineImpl {
   private isAnalyzing = false;
+  private lastSceneImage: string | null = null;
+  private lastSceneDescription: string | null = null;
 
   /** Get active API Key from SettingsStore or environment variables */
   private getApiKey(): string {
@@ -23,6 +29,14 @@ class GeminiVisionEngineImpl {
     if (fromStore) return fromStore;
     const fromEnv = (import.meta.env.VITE_GEMINI_API_KEY as string | undefined)?.trim();
     return fromEnv || '';
+  }
+
+  hasApiKey(): boolean {
+    return this.getApiKey().length > 0;
+  }
+
+  hasRecentScene(): boolean {
+    return this.lastSceneImage !== null;
   }
 
   /** Get active model from SettingsStore or environment variables (defaults to gemini-2.5-flash) */
@@ -89,7 +103,7 @@ class GeminiVisionEngineImpl {
       ],
       generationConfig: {
         temperature: 0.2,
-        maxOutputTokens: 250,
+        maxOutputTokens: 350,
       },
     };
 
@@ -127,29 +141,62 @@ class GeminiVisionEngineImpl {
     imageBase64: string,
     fallbackObjectsSummary?: string
   ): Promise<string> {
+    const lang = SettingsStore.get('language') || 'hi';
     const apiKey = this.getApiKey();
     if (!apiKey) {
       if (fallbackObjectsSummary) {
-        return `Google AI is unconfigured. Based on sensor detection: ${fallbackObjectsSummary}. Add a free Gemini API key in Settings for full scene details.`;
+        return `${fallbackObjectsSummary}.`;
       }
-      return 'Google Gemini API key not configured. Tap Settings with two fingers to add your free Google AI key.';
+      return 'Google Gemini API key not configured. Open Settings with two fingers to add your free Google AI key.';
     }
 
+    this.lastSceneImage = imageBase64;
     this.isAnalyzing = true;
     try {
+      const langDirective = buildGeminiLanguageInstruction(lang);
       const systemPrompt =
         'You are TriNetra, a real-time spatial navigation assistant for a completely blind pedestrian. ' +
         'Describe this scene in exactly 2 short, concise sentences. ' +
-        'Identify walkable ground path, key obstacles, doors, and important items using clock relative directions ' +
-        '(e.g., at 12 o\'clock, 2 o\'clock, 9 o\'clock) and approximate distance (e.g. 2 meters or 6 feet). ' +
-        'Never use visual metaphors like "looks nice". Prioritize walking safety and immediate orientation.';
+        'Identify walkable ground path, key obstacles, doors, stairs, or important items using clock directions ' +
+        '(e.g., 12 o\'clock, 2 o\'clock, 9 o\'clock) and approximate distance. ' +
+        'Never use visual metaphors. Prioritize walking safety. ' +
+        langDirective;
 
       const result = await this.callGemini(
         'Describe what is directly ahead of me and where I can safely walk.',
         imageBase64,
         systemPrompt
       );
+      this.lastSceneDescription = result;
       return result;
+    } finally {
+      this.isAnalyzing = false;
+    }
+  }
+
+  /**
+   * 1b. Conversational Follow-up Q&A on last captured scene
+   */
+  async askFollowUp(question: string): Promise<string> {
+    const lang = SettingsStore.get('language') || 'hi';
+    if (!this.lastSceneImage) {
+      return getPhrase(lang, 'no_recent_scene');
+    }
+    const apiKey = this.getApiKey();
+    if (!apiKey) {
+      return 'Google Gemini API key not configured.';
+    }
+
+    this.isAnalyzing = true;
+    try {
+      const langDirective = buildGeminiLanguageInstruction(lang);
+      const systemPrompt =
+        'You are TriNetra assisting a blind user with follow-up questions about the scene they just captured. ' +
+        'Answer directly in 1 to 2 short, clear spoken sentences. ' +
+        `Previous summary: "${this.lastSceneDescription || 'N/A'}". ` +
+        langDirective;
+
+      return await this.callGemini(question, this.lastSceneImage, systemPrompt);
     } finally {
       this.isAnalyzing = false;
     }
@@ -159,6 +206,7 @@ class GeminiVisionEngineImpl {
    * 2. Read Text & Signs (OCR)
    */
   async readText(imageBase64: string): Promise<string> {
+    const lang = SettingsStore.get('language') || 'hi';
     const apiKey = this.getApiKey();
     if (!apiKey) {
       return 'Google OCR requires an API key in Settings.';
@@ -166,15 +214,16 @@ class GeminiVisionEngineImpl {
 
     this.isAnalyzing = true;
     try {
+      const langDirective = buildGeminiLanguageInstruction(lang);
       const systemPrompt =
-        'You are an expert OCR transcription engine for the visually impaired. ' +
-        'Transcribe ONLY the exact visible printed and handwritten text in this image verbatim. ' +
-        'Preserve line breaks, names, room numbers, labels, signs, dates, and currency values accurately. ' +
-        'Do not describe the scene, do not paraphrase, and do not add conversational filler. ' +
-        'If no text is visible or legible, reply exactly with: "No text detected."';
+        'You are an expert OCR engine for a blind user. ' +
+        'Read all visible printed or handwritten text accurately (signs, room numbers, medicine labels, dates, currency). ' +
+        'If the sign is in English or another script, transcribe the exact names/numbers accurately and explain briefly if needed. ' +
+        'If no text is visible or legible, say that cleanly. ' +
+        langDirective;
 
       return await this.callGemini(
-        'Transcribe all text in this image verbatim.',
+        'Read all visible text in this image accurately.',
         imageBase64,
         systemPrompt
       );
@@ -190,6 +239,7 @@ class GeminiVisionEngineImpl {
     imageBase64: string,
     targetName: string
   ): Promise<TargetFindResult> {
+    const lang = SettingsStore.get('language') || 'hi';
     const apiKey = this.getApiKey();
     if (!apiKey) {
       return {
@@ -201,13 +251,13 @@ class GeminiVisionEngineImpl {
 
     this.isAnalyzing = true;
     try {
+      const langDirective = buildGeminiLanguageInstruction(lang);
       const prompt =
         `Is there a ${targetName} visible in this image? ` +
         `Reply in strict JSON with no markdown formatting: ` +
-        `{"found": boolean, "direction": "left" | "center" | "right" | "not_found", "distance": "approximate distance", "details": "one short sentence description"}`;
+        `{"found": boolean, "direction": "left" | "center" | "right" | "not_found", "distance": "approximate distance", "details": "one very short sentence telling a blind person where it is; for the details field only: ${langDirective}"}`;
 
       const raw = await this.callGemini(prompt, imageBase64);
-      // Clean JSON formatting
       const cleanJson = raw.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
       const parsed = JSON.parse(cleanJson);
       return {
@@ -220,7 +270,7 @@ class GeminiVisionEngineImpl {
       return {
         found: false,
         direction: 'not_found',
-        details: `Unable to detect ${targetName}.`,
+        details: getPhrase(lang, 'target_not_found'),
       };
     } finally {
       this.isAnalyzing = false;
@@ -231,6 +281,7 @@ class GeminiVisionEngineImpl {
    * 4. Identify Currency & Banknotes
    */
   async readCurrency(imageBase64: string): Promise<string> {
+    const lang = SettingsStore.get('language') || 'hi';
     const apiKey = this.getApiKey();
     if (!apiKey) {
       return 'Currency detection requires an API key in Settings.';
@@ -238,10 +289,12 @@ class GeminiVisionEngineImpl {
 
     this.isAnalyzing = true;
     try {
+      const langDirective = buildGeminiLanguageInstruction(lang);
       const prompt =
-        'Identify any paper banknote or currency bill in this image. ' +
-        'State the country, denomination, and currency name in one direct sentence (e.g. "500 Indian Rupees", "20 US Dollars"). ' +
-        'If no currency is clearly visible, reply with: "No currency detected."';
+        'Identify any paper banknote or currency bill in this image clearly. ' +
+        'State the country, denomination, and currency name in one direct sentence. ' +
+        'If no currency is visible, state that clearly. ' +
+        langDirective;
 
       return await this.callGemini(prompt, imageBase64);
     } finally {

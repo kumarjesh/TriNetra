@@ -31,7 +31,16 @@ import { GeminiVisionEngine } from './engines/GeminiVisionEngine';
 import { LightDetectorEngine } from './engines/LightDetectorEngine';
 import { TargetFinderEngine } from './engines/TargetFinderEngine';
 import { TextReaderEngine } from './engines/TextReaderEngine';
-import { PHRASES, SUPPORTED_LANGUAGES } from './i18n/IndicTranslations';
+import { AssistiveToolsEngine } from './engines/AssistiveToolsEngine';
+import { VoiceCommandEngine } from './engines/VoiceCommandEngine';
+import { parseVoiceCommand, type ParsedVoiceIntent } from './engines/CommandIntentParser';
+import { CalibrationManager } from './engines/CalibrationManager';
+import {
+  PHRASES,
+  SUPPORTED_LANGUAGES,
+  getPhrase,
+  localizeTargetName,
+} from './i18n/IndicTranslations';
 
 import type {
   ScanningState,
@@ -79,6 +88,7 @@ export function App() {
   const [lightLuminance, setLightLuminance] = useState<number>(0);
   const [isAnalyzingScene, setIsAnalyzingScene] = useState<boolean>(false);
   const [isReadingCurrency, setIsReadingCurrency] = useState<boolean>(false);
+  const [isListeningVoice, setIsListeningVoice] = useState<boolean>(false);
 
   // Detection & metrics for HUD / Debug canvas
   const [rawDetections, setRawDetections] = useState<RawDetection[]>([]);
@@ -106,9 +116,18 @@ export function App() {
     checkAvailability: checkTorchAvailable,
   } = useTorch(stream);
 
-  // Apply theme to document element and initialize background telemetry
+  // Apply theme to document element and initialize background telemetry & saved audio rates
   useEffect(() => {
     PerformanceMonitor.init();
+    const initial = SettingsStore.getAll();
+    SpeechEngine.setRate(initial.speechRate);
+    SpatialAudioEngine.setVolume(initial.sonarVolume);
+    HapticsEngine.setIntensity(initial.hapticIntensity);
+
+    VoiceCommandEngine.onListeningChange(setIsListeningVoice);
+    return () => {
+      VoiceCommandEngine.onListeningChange(() => {});
+    };
   }, []);
 
   useEffect(() => {
@@ -186,9 +205,9 @@ export function App() {
         setTrackedObjects(objects);
         AlertPolicyEngine.evaluate(objects);
 
-        // If target finder active, check for matches
+        // If target finder active, check local COCO matches & hybrid Gemini fallback
         if (activeAssistiveTool === 'FIND_TARGET') {
-          TargetFinderEngine.checkLocalMatches(objects);
+          TargetFinderEngine.checkLocalMatches(objects, () => captureFrame(1280, 0.85));
         }
       });
 
@@ -251,10 +270,7 @@ export function App() {
         setUnlocked(true);
         setScanningState('ACTIVE');
         const lang = SettingsStore.get('language') || 'hi';
-        const startupMsg = lang === 'hi'
-          ? 'त्रिनेत्र सक्रिय। स्कैनिंग शुरू हो गई है।'
-          : 'TriNetra active. Scanning started.';
-        SpeechEngine.speak(startupMsg, 'HIGH');
+        SpeechEngine.speak(getPhrase(lang, 'trinetra_active'), 'HIGH');
       } else {
         setInitProgress('Model load failed. Tap to retry.');
         SpeechEngine.speak('Failed to load vision model. Please check internet connection and retry.', 'HIGH');
@@ -315,21 +331,37 @@ export function App() {
       batteryText = `Battery ${Math.round(metrics.batteryPct)} percent. `;
     }
 
+    const lang = SettingsStore.get('language') || 'hi';
     const fps = metrics.effectiveFps > 0 ? metrics.effectiveFps : 4;
-    const fpsText = `Running at ${fps} frames per second. `;
-    const modeText = `Mode is ${verbosityMode.replace(/_/g, ' ').toLowerCase()}. `;
-    const toolText =
-      activeAssistiveTool !== 'NONE'
-        ? `Active tool: ${activeAssistiveTool.replace(/_/g, ' ').toLowerCase()}. `
-        : '';
-    const batteryAnnouncement = batteryText || 'Battery percentage unavailable on this browser. ';
-    const statusText = `${modeText}${toolText}${batteryAnnouncement}${fpsText}Hazard status is ${hazardStatus.toLowerCase()}.`;
+    const batteryPct = batteryText.match(/\d+/)?.[0];
+
+    const modeMap: Record<VerbosityMode, string> = {
+      FULL: getPhrase(lang, 'mode_full'),
+      VOICE_ONLY: getPhrase(lang, 'mode_voice'),
+      SONAR_ONLY: getPhrase(lang, 'mode_sonar'),
+      EMERGENCY_ONLY: getPhrase(lang, 'mode_emergency'),
+    };
+    const batteryPart = batteryPct
+      ? lang === 'hi'
+        ? `बैटरी ${batteryPct} प्रतिशत। `
+        : lang === 'kn'
+          ? `ಬ್ಯಾಟರಿ ${batteryPct} ಶೇಕಡಾ. `
+          : `Battery ${batteryPct} percent. `
+      : '';
+    const fpsPart =
+      lang === 'hi'
+        ? `गति ${fps} फ्रेम प्रति सेकंड। `
+        : lang === 'kn'
+          ? `ವೇಗ ${fps} ಫ್ರೇಮ್‌ಗಳು. `
+          : `Running at ${fps} frames per second. `;
+    const statusText = `${modeMap[verbosityMode]} ${batteryPart}${fpsPart}${hazardStatus}.`;
 
     SpeechEngine.speak(statusText, 'HIGH');
-  }, [verbosityMode, activeAssistiveTool, hazardStatus]);
+  }, [verbosityMode, hazardStatus]);
 
   // Cycle Verbosity Mode
   const cycleVerbosityMode = useCallback(() => {
+    const lang = SettingsStore.get('language') || 'hi';
     const modes: VerbosityMode[] = [
       'FULL',
       'VOICE_ONLY',
@@ -340,26 +372,28 @@ export function App() {
     const nextMode = modes[(currentIndex + 1) % modes.length];
 
     SettingsStore.set({ verbosityMode: nextMode });
-    const labels: Record<VerbosityMode, string> = {
-      FULL: 'Full audio mode',
-      VOICE_ONLY: 'Voice only mode',
-      SONAR_ONLY: 'Sonar only mode',
-      EMERGENCY_ONLY: 'Emergency only mode',
+    const keys: Record<VerbosityMode, string> = {
+      FULL: 'mode_full',
+      VOICE_ONLY: 'mode_voice',
+      SONAR_ONLY: 'mode_sonar',
+      EMERGENCY_ONLY: 'mode_emergency',
     };
-    SpeechEngine.speak(labels[nextMode], 'HIGH');
+    SpeechEngine.speak(getPhrase(lang, keys[nextMode]), 'HIGH');
   }, [verbosityMode]);
 
   // Emergency Pause (Kill everything)
   const emergencyPause = useCallback(() => {
+    const lang = SettingsStore.get('language') || 'hi';
     VisionPipeline.stop();
     SpatialAudioEngine.stopAll();
     LightDetectorEngine.stop();
     TextReaderEngine.stop();
     TargetFinderEngine.stop();
+    VoiceCommandEngine.cancel();
     setActiveAssistiveTool('NONE');
     SpeechEngine.cancel();
     setScanningState('PAUSED');
-    SpeechEngine.speak('TriNetra emergency pause. Tap screen to resume.', 'CRITICAL_INTERRUPT');
+    SpeechEngine.speak(getPhrase(lang, 'emergency_pause'), 'CRITICAL_INTERRUPT');
   }, []);
 
   // Flashlight toggle with spoken confirmation & browser restriction detection
@@ -384,25 +418,26 @@ export function App() {
   // 1. Describe Scene (Google Gemini Multimodal AI)
   const handleDescribeScene = useCallback(async () => {
     if (isAnalyzingScene) return;
+    const lang = SettingsStore.get('language') || 'hi';
     const frame = captureFrame(1600, 0.95);
     if (!frame) {
-      SpeechEngine.speak('Camera not ready for scene description.', 'HIGH');
+      SpeechEngine.speak(getPhrase(lang, 'camera_not_ready'), 'HIGH');
       return;
     }
 
     setIsAnalyzingScene(true);
-    SpeechEngine.speak('Analyzing scene with Google AI...', 'HIGH');
+    SpeechEngine.speak(getPhrase(lang, 'analyzing_scene'), 'HIGH');
 
     const objectsSummary =
       trackedObjects.length > 0
         ? trackedObjects.map((o) => `${o.class} ${o.proximityBand.toLowerCase()}`).join(', ')
-        : 'path appears clear of large obstacles';
+        : getPhrase(lang, 'clear');
 
     try {
       const description = await GeminiVisionEngine.describeScene(frame, objectsSummary);
       SpeechEngine.speak(description, 'CRITICAL_INTERRUPT');
     } catch {
-      SpeechEngine.speak('Scene description failed. Please check internet connection.', 'HIGH');
+      SpeechEngine.speak(getPhrase(lang, 'scene_failed'), 'HIGH');
     } finally {
       setIsAnalyzingScene(false);
     }
@@ -423,23 +458,25 @@ export function App() {
 
   // 3. Toggle Light Detector Tone
   const handleToggleLightDetector = useCallback(() => {
+    const lang = SettingsStore.get('language') || 'hi';
     if (activeAssistiveTool === 'LIGHT_DETECTOR') {
       LightDetectorEngine.stop();
       setActiveAssistiveTool('NONE');
-      SpeechEngine.speak('Light tone off', 'MEDIUM');
+      SpeechEngine.speak(getPhrase(lang, 'light_tone_off'), 'MEDIUM');
     } else {
       if (!videoRef.current) return;
       TextReaderEngine.stop();
       TargetFinderEngine.stop();
       LightDetectorEngine.start(videoRef.current);
       setActiveAssistiveTool('LIGHT_DETECTOR');
-      SpeechEngine.speak('Light tone active. Pitch rises near light sources.', 'HIGH');
+      SpeechEngine.speak(getPhrase(lang, 'light_tone_on'), 'HIGH');
     }
   }, [activeAssistiveTool, videoRef]);
 
   // 4. Cycle / Toggle Target Finder Mode
   const handleCycleFindTarget = useCallback(
     (forward = true) => {
+      const lang = SettingsStore.get('language') || 'hi';
       TextReaderEngine.stop();
       LightDetectorEngine.stop();
 
@@ -452,7 +489,8 @@ export function App() {
       TargetFinderEngine.start();
       setActiveAssistiveTool('FIND_TARGET');
 
-      SpeechEngine.speak(`Target set to ${newTarget}. Point camera to locate.`, 'HIGH');
+      const localName = localizeTargetName(newTarget, lang);
+      SpeechEngine.speak(localName, 'HIGH');
     },
     []
   );
@@ -460,14 +498,15 @@ export function App() {
   // 5. Read Currency
   const handleTriggerCurrency = useCallback(async () => {
     if (isReadingCurrency) return;
+    const lang = SettingsStore.get('language') || 'hi';
     const frame = captureFrame(1600, 0.95);
     if (!frame) {
-      SpeechEngine.speak('Camera not ready for currency reading.', 'HIGH');
+      SpeechEngine.speak(getPhrase(lang, 'camera_not_ready'), 'HIGH');
       return;
     }
 
     setIsReadingCurrency(true);
-    SpeechEngine.speak('Reading currency...', 'HIGH');
+    SpeechEngine.speak(getPhrase(lang, 'reading_currency'), 'HIGH');
     try {
       const result = await GeminiVisionEngine.readCurrency(frame);
       SpeechEngine.speak(result, 'CRITICAL_INTERRUPT');
@@ -475,20 +514,70 @@ export function App() {
       console.error('Currency reader error:', err);
       const msg = err instanceof Error ? err.message : '';
       if (msg.includes('NO_API_KEY')) {
-        SpeechEngine.speak('Google API key not configured. Add it in Settings or env file.', 'HIGH');
+        SpeechEngine.speak('Google API key not configured. Add it in Settings.', 'HIGH');
       } else {
-        SpeechEngine.speak('Currency reading failed. Please check internet connection.', 'HIGH');
+        SpeechEngine.speak(getPhrase(lang, 'currency_failed'), 'HIGH');
       }
     } finally {
       setIsReadingCurrency(false);
     }
   }, [captureFrame, isReadingCurrency]);
 
+  // 6. Barcode / UPI QR Scan
+  const handleScanBarcode = useCallback(async () => {
+    const lang = SettingsStore.get('language') || 'hi';
+    if (!videoRef.current) {
+      SpeechEngine.speak(getPhrase(lang, 'camera_not_ready'), 'HIGH');
+      return;
+    }
+    const result = await AssistiveToolsEngine.scanBarcode(videoRef.current, lang);
+    if (result) {
+      HapticsEngine.pulse(60);
+      SpeechEngine.speak(result, 'CRITICAL_INTERRUPT');
+    } else {
+      // Fallback: let Gemini read any visible text/QR if native BarcodeDetector unsupported
+      const frame = captureFrame(1600, 0.95);
+      if (frame && GeminiVisionEngine.hasApiKey()) {
+        SpeechEngine.speak(getPhrase(lang, 'reading_text'), 'HIGH');
+        const text = await GeminiVisionEngine.readText(frame);
+        SpeechEngine.speak(text, 'CRITICAL_INTERRUPT');
+      } else {
+        SpeechEngine.speak(getPhrase(lang, 'qr_not_found'), 'HIGH');
+      }
+    }
+  }, [videoRef, captureFrame]);
+
+  // 7. Identify Center Color (Offline)
+  const handleCheckColor = useCallback(() => {
+    const lang = SettingsStore.get('language') || 'hi';
+    if (!videoRef.current) {
+      SpeechEngine.speak(getPhrase(lang, 'camera_not_ready'), 'HIGH');
+      return;
+    }
+    const colorName = AssistiveToolsEngine.identifyCenterColor(videoRef.current, lang);
+    if (colorName) {
+      HapticsEngine.pulse(45);
+      SpeechEngine.speak(colorName, 'CRITICAL_INTERRUPT');
+    } else {
+      SpeechEngine.speak(getPhrase(lang, 'camera_not_ready'), 'HIGH');
+    }
+  }, [videoRef]);
+
+  // 8. Emergency SOS Location
+  const handleTriggerSos = useCallback(() => {
+    const lang = SettingsStore.get('language') || 'hi';
+    void AssistiveToolsEngine.triggerSos(lang);
+  }, []);
+
   // Toggle light/dark theme
   const toggleTheme = useCallback(() => {
+    const lang = SettingsStore.get('language') || 'hi';
     const nextTheme: AppTheme = theme === 'dark' ? 'light' : 'dark';
     SettingsStore.set({ theme: nextTheme });
-    SpeechEngine.speak(`Switched to ${nextTheme} mode`, 'HIGH');
+    SpeechEngine.speak(
+      getPhrase(lang, nextTheme === 'dark' ? 'dark_mode' : 'light_mode'),
+      'HIGH'
+    );
   }, [theme]);
 
   // Cycle languages on the fly via 3-finger horizontal swipe
@@ -507,9 +596,273 @@ export function App() {
     SpeechEngine.speak(phrase, 'CRITICAL_INTERRUPT');
   }, []);
 
+  // Execute parsed voice command across ALL settings and navigation features
+  const executeVoiceIntent = useCallback(
+    async (intent: ParsedVoiceIntent): Promise<'PAUSE' | 'KEEP'> => {
+      const lang = SettingsStore.get('language') || 'hi';
+
+      switch (intent.type) {
+        case 'SET_LANGUAGE': {
+          SettingsStore.set({ language: intent.language });
+          const phrase = PHRASES[intent.language]?.language_switched || `Language ${intent.language}`;
+          SpeechEngine.speak(phrase, 'CRITICAL_INTERRUPT');
+          return 'KEEP';
+        }
+        case 'SET_SPEED': {
+          SettingsStore.set({ speechRate: intent.rate });
+          SpeechEngine.setRate(intent.rate);
+          SpeechEngine.speak(`Speech rate ${intent.rate.toFixed(1)}`, 'CRITICAL_INTERRUPT');
+          return 'KEEP';
+        }
+        case 'ADJUST_SPEED': {
+          const current = SettingsStore.get('speechRate') || 1.1;
+          const next = Math.max(0.6, Math.min(1.8, Math.round((current + intent.delta) * 10) / 10));
+          SettingsStore.set({ speechRate: next });
+          SpeechEngine.setRate(next);
+          SpeechEngine.speak(`Speech rate ${next.toFixed(1)}`, 'CRITICAL_INTERRUPT');
+          return 'KEEP';
+        }
+        case 'SET_VERBOSITY': {
+          SettingsStore.set({ verbosityMode: intent.mode });
+          const keys: Record<VerbosityMode, string> = {
+            FULL: 'mode_full',
+            VOICE_ONLY: 'mode_voice',
+            SONAR_ONLY: 'mode_sonar',
+            EMERGENCY_ONLY: 'mode_emergency',
+          };
+          SpeechEngine.speak(getPhrase(lang, keys[intent.mode]), 'CRITICAL_INTERRUPT');
+          return 'KEEP';
+        }
+        case 'SET_HAPTICS': {
+          SettingsStore.set({ hapticIntensity: intent.intensity });
+          HapticsEngine.setIntensity(intent.intensity);
+          HapticsEngine.pulse(65);
+          SpeechEngine.speak(`Vibration ${intent.intensity.toLowerCase()}`, 'CRITICAL_INTERRUPT');
+          return 'KEEP';
+        }
+        case 'SET_CAMERA_PRESET': {
+          CalibrationManager.applyPreset(intent.preset);
+          SpeechEngine.speak(`Camera preset set to ${intent.preset}`, 'CRITICAL_INTERRUPT');
+          return 'KEEP';
+        }
+        case 'SET_CONFIDENCE': {
+          SettingsStore.set({ confidenceThreshold: intent.threshold });
+          SpeechEngine.speak(
+            `Detection sensitivity ${Math.round(intent.threshold * 100)} percent`,
+            'CRITICAL_INTERRUPT'
+          );
+          return 'KEEP';
+        }
+        case 'ADJUST_CONFIDENCE': {
+          const cur = SettingsStore.get('confidenceThreshold') || 0.3;
+          const next = Math.max(0.3, Math.min(0.8, Math.round((cur + intent.delta) * 20) / 20));
+          SettingsStore.set({ confidenceThreshold: next });
+          SpeechEngine.speak(
+            `Detection sensitivity ${Math.round(next * 100)} percent`,
+            'CRITICAL_INTERRUPT'
+          );
+          return 'KEEP';
+        }
+        case 'SET_AMBIENT_INTERVAL': {
+          SettingsStore.set({ ambientStatusInterval: intent.seconds });
+          SpeechEngine.speak(`Clear path every ${intent.seconds} seconds`, 'CRITICAL_INTERRUPT');
+          return 'KEEP';
+        }
+        case 'SET_FIND_TARGET': {
+          TextReaderEngine.stop();
+          LightDetectorEngine.stop();
+          setFindTarget(intent.target);
+          SettingsStore.set({ findTarget: intent.target });
+          TargetFinderEngine.setTarget(intent.target);
+          if (intent.activate) {
+            TargetFinderEngine.start();
+            setActiveAssistiveTool('FIND_TARGET');
+          }
+          SpeechEngine.speak(localizeTargetName(intent.target, lang), 'CRITICAL_INTERRUPT');
+          return 'KEEP';
+        }
+        case 'STOP_FIND_TARGET': {
+          TargetFinderEngine.stop();
+          if (activeAssistiveTool === 'FIND_TARGET') setActiveAssistiveTool('NONE');
+          SpeechEngine.speak('Target finder stopped.', 'CRITICAL_INTERRUPT');
+          return 'KEEP';
+        }
+        case 'SET_THEME': {
+          SettingsStore.set({ theme: intent.theme });
+          SpeechEngine.speak(
+            getPhrase(lang, intent.theme === 'dark' ? 'dark_mode' : 'light_mode'),
+            'CRITICAL_INTERRUPT'
+          );
+          return 'KEEP';
+        }
+        case 'SET_DEBUG_OVERLAY': {
+          SettingsStore.set({ showDebugOverlay: intent.enabled });
+          SpeechEngine.speak(
+            `Debug overlay ${intent.enabled ? 'enabled' : 'disabled'}`,
+            'CRITICAL_INTERRUPT'
+          );
+          return 'KEEP';
+        }
+        case 'SET_VOICE_ENGINE': {
+          SettingsStore.set({ voiceEngine: intent.mode });
+          SpeechEngine.speak(
+            intent.mode === 'SARVAM_CLOUD' ? 'Sarvam cloud voice enabled' : 'Offline hybrid voice enabled',
+            'CRITICAL_INTERRUPT'
+          );
+          return 'KEEP';
+        }
+        case 'SET_CURB_GUARD': {
+          SettingsStore.set({ curbGuardEnabled: intent.enabled });
+          SpeechEngine.speak(
+            getPhrase(lang, intent.enabled ? 'curb_guard_on' : 'curb_guard_off'),
+            'CRITICAL_INTERRUPT'
+          );
+          return 'KEEP';
+        }
+        case 'TORCH': {
+          if (
+            intent.state === 'toggle' ||
+            (intent.state === 'on' && !torchOn) ||
+            (intent.state === 'off' && torchOn)
+          ) {
+            await handleTorchToggle();
+          } else {
+            SpeechEngine.speak(
+              getPhrase(lang, torchOn ? 'flashlight_on' : 'flashlight_off'),
+              'CRITICAL_INTERRUPT'
+            );
+          }
+          return 'KEEP';
+        }
+        case 'SCANNING': {
+          if (intent.state === 'emergency') {
+            emergencyPause();
+            return 'PAUSE';
+          }
+          if (intent.state === 'pause') {
+            if (scanningState === 'ACTIVE') toggleScanning();
+            else SpeechEngine.speak(getPhrase(lang, 'scanning_paused'), 'CRITICAL_INTERRUPT');
+            return 'PAUSE';
+          }
+          VisionPipeline.start();
+          setScanningState('ACTIVE');
+          SpeechEngine.speak(getPhrase(lang, 'scanning_active'), 'CRITICAL_INTERRUPT');
+          return 'KEEP';
+        }
+        case 'REPEAT_SUMMARY':
+          repeatHazardSummary();
+          return 'KEEP';
+        case 'ANNOUNCE_STATUS':
+          await announceStatus();
+          return 'KEEP';
+        case 'DESCRIBE_SCENE':
+          await handleDescribeScene();
+          return 'KEEP';
+        case 'READ_TEXT':
+          if (intent.action === 'off' && activeAssistiveTool !== 'TEXT_READER') return 'KEEP';
+          if (intent.action === 'on' && activeAssistiveTool === 'TEXT_READER') return 'KEEP';
+          handleToggleTextReader();
+          return 'KEEP';
+        case 'READ_CURRENCY':
+          await handleTriggerCurrency();
+          return 'KEEP';
+        case 'SCAN_BARCODE':
+          await handleScanBarcode();
+          return 'KEEP';
+        case 'CHECK_COLOR':
+          handleCheckColor();
+          return 'KEEP';
+        case 'LIGHT_DETECTOR':
+          if (intent.action === 'off' && activeAssistiveTool !== 'LIGHT_DETECTOR') return 'KEEP';
+          if (intent.action === 'on' && activeAssistiveTool === 'LIGHT_DETECTOR') return 'KEEP';
+          handleToggleLightDetector();
+          return 'KEEP';
+        case 'SETTINGS_MODAL':
+          setSettingsOpen(intent.open);
+          SpeechEngine.speak(
+            getPhrase(lang, intent.open ? 'settings_opened' : 'settings_closed'),
+            'CRITICAL_INTERRUPT'
+          );
+          return 'KEEP';
+        case 'SOS_LOCATION':
+          handleTriggerSos();
+          return 'KEEP';
+        case 'VOICE_HELP':
+          SpeechEngine.speak(getPhrase(lang, 'voice_help'), 'CRITICAL_INTERRUPT');
+          return 'KEEP';
+        case 'FOLLOW_UP_QUESTION': {
+          if (!GeminiVisionEngine.hasRecentScene()) {
+            await handleDescribeScene();
+            return 'KEEP';
+          }
+          SpeechEngine.speak(getPhrase(lang, 'analyzing_scene'), 'HIGH');
+          const answer = await GeminiVisionEngine.askFollowUp(intent.question);
+          SpeechEngine.speak(answer, 'CRITICAL_INTERRUPT');
+          return 'KEEP';
+        }
+      }
+    },
+    [
+      activeAssistiveTool,
+      announceStatus,
+      emergencyPause,
+      handleCheckColor,
+      handleDescribeScene,
+      handleScanBarcode,
+      handleToggleLightDetector,
+      handleToggleTextReader,
+      handleTorchToggle,
+      handleTriggerCurrency,
+      handleTriggerSos,
+      repeatHazardSummary,
+      scanningState,
+      toggleScanning,
+      torchOn,
+    ]
+  );
+
+  // Trigger hands-free / Push-to-Talk voice command safely
+  const handleVoiceCommand = useCallback(async () => {
+    const lang = SettingsStore.get('language') || 'hi';
+    if (!SettingsStore.get('voiceCommandsEnabled')) return;
+
+    const wasActive = scanningState === 'ACTIVE';
+    if (wasActive) {
+      VisionPipeline.stop();
+    }
+
+    const result = await VoiceCommandEngine.listenForCommand(lang);
+    let stayPaused = false;
+
+    if (!result || !result.transcript) {
+      SpeechEngine.speak(getPhrase(lang, 'voice_unavailable'), 'HIGH');
+    } else {
+      const intent = parseVoiceCommand(result.transcript);
+      if (!intent) {
+        SpeechEngine.speak(getPhrase(lang, 'command_not_understood'), 'HIGH');
+      } else {
+        const outcome = await executeVoiceIntent(intent);
+        stayPaused = outcome === 'PAUSE';
+      }
+    }
+
+    if (wasActive && !stayPaused) {
+      VisionPipeline.start();
+    }
+  }, [executeVoiceIntent, scanningState]);
+
+  // Bind Bluetooth / wired headphone Play/Pause button to Voice Commands
+  useEffect(() => {
+    if (!unlocked) return;
+    return VoiceCommandEngine.bindMediaButton(() => {
+      void handleVoiceCommand();
+    });
+  }, [unlocked, handleVoiceCommand]);
+
   // Handle blind-first touch gestures
   const handleGesture = useCallback(
     (gesture: GestureType) => {
+      const lang = SettingsStore.get('language') || 'hi';
       switch (gesture) {
         case 'tap':
           toggleScanning();
@@ -530,7 +883,7 @@ export function App() {
           toggleTheme();
           break;
         case 'long-press':
-          cycleVerbosityMode();
+          void handleVoiceCommand();
           break;
         case 'two-finger-tap':
           handleDescribeScene();
@@ -554,7 +907,7 @@ export function App() {
           setSettingsOpen((prev) => {
             const next = !prev;
             SpeechEngine.speak(
-              next ? 'Settings opened' : 'Settings closed',
+              getPhrase(lang, next ? 'settings_opened' : 'settings_closed'),
               'CRITICAL_INTERRUPT'
             );
             return next;
@@ -569,6 +922,12 @@ export function App() {
         case 'three-finger-swipe-left':
           cycleLanguage(false);
           break;
+        case 'three-finger-swipe-up':
+          void handleScanBarcode();
+          break;
+        case 'three-finger-swipe-down':
+          handleCheckColor();
+          break;
         default:
           break;
       }
@@ -581,11 +940,14 @@ export function App() {
       cycleVerbosityMode,
       toggleTheme,
       cycleLanguage,
+      handleVoiceCommand,
       handleDescribeScene,
       handleToggleTextReader,
       handleToggleLightDetector,
       handleCycleFindTarget,
       handleTriggerCurrency,
+      handleScanBarcode,
+      handleCheckColor,
       emergencyPause,
     ]
   );
@@ -619,6 +981,7 @@ export function App() {
         lightLuminancePercent={lightLuminance}
         isAnalyzingScene={isAnalyzingScene}
         isReadingCurrency={isReadingCurrency}
+        isListeningVoice={isListeningVoice}
         onToggleTheme={toggleTheme}
         onOpenSettings={() => setSettingsOpen(true)}
         onTriggerDescribe={handleDescribeScene}
@@ -626,6 +989,10 @@ export function App() {
         onToggleLightDetector={handleToggleLightDetector}
         onCycleFindTarget={() => handleCycleFindTarget(true)}
         onTriggerCurrency={handleTriggerCurrency}
+        onTriggerVoiceCommand={() => void handleVoiceCommand()}
+        onScanBarcode={() => void handleScanBarcode()}
+        onCheckColor={handleCheckColor}
+        onTriggerSos={handleTriggerSos}
       />
 
       {/* 3. Full-Screen Gesture Interaction Surface */}
@@ -643,7 +1010,8 @@ export function App() {
           theme={theme}
           onDismiss={() => {
             setSafetyBriefingSeen(true);
-            SpeechEngine.speak('Safety acknowledged. TriNetra active.', 'HIGH');
+            const lang = SettingsStore.get('language') || 'hi';
+            SpeechEngine.speak(getPhrase(lang, 'safety_acknowledged'), 'HIGH');
           }}
         />
       )}

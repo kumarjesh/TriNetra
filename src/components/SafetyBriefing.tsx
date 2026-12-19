@@ -33,7 +33,8 @@ export function SafetyBriefing({ theme, onDismiss }: SafetyBriefingProps) {
       role="alertdialog"
       aria-modal="true"
       aria-labelledby="safety-heading"
-      className={`fixed inset-0 z-[100] flex items-center justify-center p-4 sm:p-6 backdrop-blur-md transition-colors ${
+      onClick={handleAcknowledge}
+      className={`fixed inset-0 z-[100] flex items-center justify-center p-4 sm:p-6 backdrop-blur-md cursor-pointer transition-colors ${
         isDark ? 'bg-black/90' : 'bg-slate-900/60'
       }`}
     >

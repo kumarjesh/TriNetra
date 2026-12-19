@@ -132,7 +132,9 @@ export type AssistiveToolMode =
   | 'TEXT_READER'
   | 'LIGHT_DETECTOR'
   | 'FIND_TARGET'
-  | 'CURRENCY';
+  | 'CURRENCY'
+  | 'BARCODE_SCAN'
+  | 'COLOR_CHECK';
 
 export const FIND_TARGET_OPTIONS = [
   'door',
@@ -148,7 +150,7 @@ export type FindTargetType = typeof FIND_TARGET_OPTIONS[number];
 
 export type SupportedLanguage = 'en' | 'hi' | 'ta' | 'te' | 'bn' | 'mr' | 'kn';
 
-export type VoiceEngineMode = 'HYBRID_INDIC' | 'SYSTEM';
+export type VoiceEngineMode = 'HYBRID_INDIC' | 'SARVAM_CLOUD' | 'SYSTEM';
 
 /** User-configurable settings persisted to localStorage */
 export interface AppSettings {
@@ -166,6 +168,11 @@ export interface AppSettings {
   ambientStatusInterval: number; // seconds
   geminiApiKey: string;
   geminiModel: string;
+  sarvamApiKey: string;
+  sarvamSpeaker: string;
+  voiceCommandsEnabled: boolean;
+  curbGuardEnabled: boolean;
+  emergencyContactPhone: string;
   lightDetectorVolume: number;
   findTarget: FindTargetType;
 }
@@ -188,6 +195,12 @@ export const DEFAULT_SETTINGS: AppSettings = {
     (import.meta.env.VITE_GEMINI_API_KEY as string | undefined)?.trim() || '',
   geminiModel:
     (import.meta.env.VITE_GEMINI_MODEL as string | undefined)?.trim() || 'gemini-2.5-flash',
+  sarvamApiKey:
+    (import.meta.env.VITE_SARVAM_API_KEY as string | undefined)?.trim() || '',
+  sarvamSpeaker: 'simran_en_customer',
+  voiceCommandsEnabled: true,
+  curbGuardEnabled: true,
+  emergencyContactPhone: '',
   lightDetectorVolume: 0.5,
   findTarget: 'door',
 };

@@ -5,12 +5,19 @@
 // using directional beacon sounds and spatial positioning.
 
 import { FIND_TARGET_OPTIONS, FindTargetType } from '../types';
+import { GeminiVisionEngine } from './GeminiVisionEngine';
+import { SpeechEngine } from './SpeechEngine';
 import type { TrackedObject } from '../types';
+
+const COCO_LOCAL_TARGETS: ReadonlySet<string> = new Set(['chair', 'person']);
+const CLOUD_FIND_INTERVAL_MS = 3800;
 
 class TargetFinderEngineImpl {
   private currentTarget: FindTargetType = 'door';
   private isActive = false;
   private lastBeaconTime = 0;
+  private lastCloudScanTime = 0;
+  private isScanningCloud = false;
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
 
@@ -108,12 +115,17 @@ class TargetFinderEngineImpl {
   }
 
   /**
-   * Check if any on-device tracked object matches current target
+   * Check if any on-device tracked object matches current target;
+   * for non-COCO targets (door, stairs, elevator, crosswalk, trash can),
+   * periodically queries Gemini Vision and emits directional stereo beacons.
    */
-  checkLocalMatches(trackedObjects: TrackedObject[]): { found: boolean; zone?: string; pan?: number } {
+  checkLocalMatches(
+    trackedObjects: TrackedObject[],
+    captureFrame?: () => string | null
+  ): { found: boolean; zone?: string; pan?: number } {
     if (!this.isActive) return { found: false };
 
-    // Direct class match for common COCO categories
+    // 1. Instant local match for COCO categories ('chair', 'person')
     const match = trackedObjects.find(
       (obj) => obj.class.toLowerCase() === this.currentTarget.toLowerCase()
     );
@@ -122,6 +134,34 @@ class TargetFinderEngineImpl {
       const pan = match.zone === 'left' ? -0.8 : match.zone === 'right' ? 0.8 : 0.0;
       this.playBeaconTone(pan, match.zone === 'center');
       return { found: true, zone: match.zone, pan };
+    }
+
+    // 2. Hybrid Cloud Vision check for structural targets missing from COCO
+    const needsCloud = !COCO_LOCAL_TARGETS.has(this.currentTarget.toLowerCase());
+    if (needsCloud && captureFrame && GeminiVisionEngine.hasApiKey()) {
+      const now = Date.now();
+      if (!this.isScanningCloud && now - this.lastCloudScanTime >= CLOUD_FIND_INTERVAL_MS) {
+        const frame = captureFrame();
+        if (frame) {
+          this.lastCloudScanTime = now;
+          this.isScanningCloud = true;
+          void GeminiVisionEngine.findTarget(frame, this.currentTarget)
+            .then((res) => {
+              if (!this.isActive) return;
+              if (res.found && res.direction !== 'not_found') {
+                const pan =
+                  res.direction === 'left' ? -0.8 : res.direction === 'right' ? 0.8 : 0.0;
+                this.playBeaconTone(pan, res.direction === 'center');
+                if (res.details) {
+                  SpeechEngine.speak(res.details, 'HIGH');
+                }
+              }
+            })
+            .finally(() => {
+              this.isScanningCloud = false;
+            });
+        }
+      }
     }
 
     return { found: false };

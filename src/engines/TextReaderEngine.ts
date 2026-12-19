@@ -6,6 +6,8 @@
 
 import { GeminiVisionEngine } from './GeminiVisionEngine';
 import { SpeechEngine } from './SpeechEngine';
+import { SettingsStore } from './SettingsStore';
+import { getPhrase } from '../i18n/IndicTranslations';
 
 class TextReaderEngineImpl {
   private isRunning = false;
@@ -20,7 +22,8 @@ class TextReaderEngineImpl {
     this.isRunning = true;
     this.lastReadText = '';
 
-    SpeechEngine.speak('Text reading mode active. Point camera at signs or text.', 'HIGH');
+    const lang = SettingsStore.get('language') || 'hi';
+    SpeechEngine.speak(getPhrase(lang, 'text_reader_on'), 'HIGH');
 
     // Attempt read every 3.5 seconds
     this.intervalId = setInterval(async () => {
@@ -57,7 +60,8 @@ class TextReaderEngineImpl {
       clearInterval(this.intervalId);
       this.intervalId = null;
     }
-    SpeechEngine.speak('Text reading mode off.', 'MEDIUM');
+    const lang = SettingsStore.get('language') || 'hi';
+    SpeechEngine.speak(getPhrase(lang, 'text_reader_off'), 'MEDIUM');
   }
 
   isActive(): boolean {
@@ -66,19 +70,20 @@ class TextReaderEngineImpl {
 
   /** Single on-demand text read */
   async readNow(captureFrame: () => string | null): Promise<string> {
+    const lang = SettingsStore.get('language') || 'hi';
     const frame = captureFrame();
     if (!frame) {
-      SpeechEngine.speak('Camera not ready for text reading.', 'HIGH');
+      SpeechEngine.speak(getPhrase(lang, 'camera_not_ready'), 'HIGH');
       return '';
     }
 
-    SpeechEngine.speak('Reading text...', 'HIGH');
+    SpeechEngine.speak(getPhrase(lang, 'reading_text'), 'HIGH');
     try {
       const text = await GeminiVisionEngine.readText(frame);
       SpeechEngine.speak(text, 'HIGH');
       return text;
     } catch {
-      SpeechEngine.speak('Failed to read text. Please check connection and try again.', 'HIGH');
+      SpeechEngine.speak(getPhrase(lang, 'scene_failed'), 'HIGH');
       return '';
     }
   }
