@@ -18,23 +18,29 @@ interface Ripple {
 
 interface GesturePadProps {
   onGesture: (gesture: GestureType) => void;
+  onHoldArmed?: () => void;
   disabled?: boolean;
   theme?: AppTheme;
 }
 
-export function GesturePad({ onGesture, disabled = false, theme = 'dark' }: GesturePadProps) {
+export function GesturePad({
+  onGesture,
+  onHoldArmed,
+  disabled = false,
+  theme = 'dark',
+}: GesturePadProps) {
   const padRef = useRef<HTMLDivElement>(null);
   const [ripples, setRipples] = useState<Ripple[]>([]);
   const rippleIdRef = useRef(0);
   const isDark = theme === 'dark';
 
-  const addRipple = useCallback((gesture: GestureType) => {
+  const addRippleLabel = useCallback((label: string) => {
     const id = ++rippleIdRef.current;
     const newRipple: Ripple = {
       id,
       x: window.innerWidth / 2,
       y: window.innerHeight / 2,
-      label: gesture.replace(/-/g, ' ').toUpperCase(),
+      label,
     };
     setRipples((prev) => [...prev.slice(-3), newRipple]);
     setTimeout(() => {
@@ -42,16 +48,22 @@ export function GesturePad({ onGesture, disabled = false, theme = 'dark' }: Gest
     }, 700);
   }, []);
 
+  const handleHoldArmed = useCallback(() => {
+    if (disabled) return;
+    addRippleLabel('VOICE READY');
+    onHoldArmed?.();
+  }, [disabled, addRippleLabel, onHoldArmed]);
+
   const handleGesture = useCallback(
     (gesture: GestureType) => {
       if (disabled) return;
-      addRipple(gesture);
+      addRippleLabel(gesture.replace(/-/g, ' ').toUpperCase());
       onGesture(gesture);
     },
-    [disabled, onGesture, addRipple]
+    [disabled, onGesture, addRippleLabel]
   );
 
-  useGestures(padRef, { onGesture: handleGesture });
+  useGestures(padRef, { onGesture: handleGesture, onHoldArmed: handleHoldArmed }, disabled);
 
   return (
     <div

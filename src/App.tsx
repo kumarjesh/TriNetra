@@ -120,6 +120,7 @@ export function App() {
   // Apply theme to document element and initialize background telemetry & saved audio rates
   useEffect(() => {
     PerformanceMonitor.init();
+    HapticsEngine.init();
     const initial = SettingsStore.getAll();
     SpeechEngine.setRate(initial.speechRate);
     SpatialAudioEngine.setVolume(initial.sonarVolume);
@@ -251,9 +252,10 @@ export function App() {
     setInitProgress('Unlocking speech and spatial audio...');
 
     try {
-      // 1. Initialize audio engines (Web Speech & Web Audio)
+      // 1. Initialize audio & haptic engines (Web Speech, Web Audio, Vibration)
       SpeechEngine.init();
       SpatialAudioEngine.init();
+      HapticsEngine.init();
 
       // 2. Start Camera
       setInitProgress('Activating camera feed...');
@@ -902,6 +904,12 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [unlocked, safetyBriefingSeen, settingsOpen, handleVoiceCommand, toggleScanning]);
 
+  const handleHoldArmed = useCallback(() => {
+    SpeechEngine.cancel();
+    SpatialAudioEngine.stopAll();
+    void SpatialAudioEngine.resume();
+  }, []);
+
   // Handle blind-first touch gestures
   const handleGesture = useCallback(
     (gesture: GestureType) => {
@@ -1043,6 +1051,7 @@ export function App() {
         <GesturePad
           theme={theme}
           onGesture={handleGesture}
+          onHoldArmed={handleHoldArmed}
           disabled={settingsOpen || !safetyBriefingSeen}
         />
       )}

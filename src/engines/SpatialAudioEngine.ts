@@ -241,6 +241,53 @@ class SpatialAudioEngineImpl {
     }, 100);
   }
 
+  /**
+   * Play a crisp direct UI/gesture cue tone on the already-warm AudioContext
+   * (bypasses sonar masterGain so gesture confirmation chimes remain audible).
+   */
+  playCueTone(
+    startFreq: number,
+    endFreq: number,
+    durationSec = 0.12,
+    volume = 0.32
+  ): boolean {
+    try {
+      if (!this.ctx) {
+        this.init();
+      }
+      if (!this.ctx) return false;
+      if (this.ctx.state === 'suspended') {
+        void this.ctx.resume().catch(() => {});
+      }
+
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(startFreq, now);
+      osc.frequency.exponentialRampToValueAtTime(
+        Math.max(40, endFreq),
+        now + Math.max(0.03, durationSec - 0.02)
+      );
+
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.exponentialRampToValueAtTime(volume, now + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + durationSec);
+
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + durationSec + 0.01);
+      osc.onended = () => {
+        osc.disconnect();
+        gain.disconnect();
+      };
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Cleanup */
   destroy(): void {
     this.stopAll();

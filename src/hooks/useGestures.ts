@@ -1,24 +1,14 @@
 // ============================================================
-// TriNetra — useGestures Hook (Blind-First Touch Engine)
+// TriNetra — useGestures Hook (Blind-First Touch & Pointer Engine)
 // ============================================================
-// Robust full-screen gesture recognition designed specifically for
-// visually impaired users. Eliminates false swipes caused by multi-finger
-// landing/lifting micro-delays AND protects timers from React re-renders
-// via stable callback refs.
-//
-// Supports:
-// - Single tap: toggle scanning
-// - Double tap: repeat hazard summary
-// - Triple tap / three-finger tap: emergency pause
-// - Long press (1 finger >= 550ms): voice command (fires on release with full browser UserActivation, or auto-fires at 1.3s)
-// - Two-finger long press (>= 550ms): open / close settings
-// - Two-finger tap: Google Gemini Multimodal Scene AI
-// - Two-finger double tap: currency / banknote reader
-// - Swipes (1 finger): up (torch), down (status), left (theme), right (audio mode)
-// - Swipes (2 fingers): up (OCR), down (light detector), left/right (find target)
-// - Swipes (3 fingers): left/right (language), up (QR/Barcode), down (color)
+// Full-screen gesture recognition designed for visually impaired users.
+// - Protects timers from React re-renders via stable callback refs.
+// - Auto-resets stale sessions so lost touch events can never lock gestures.
+// - Supports both mobile multi-touch (TouchEvent) and desktop mouse/pen
+//   holds/swipes (non-touch PointerEvent) via a single unified state machine.
 
 import { useCallback, useEffect, useRef } from 'react';
+import { SpatialAudioEngine } from '../engines/SpatialAudioEngine';
 
 export type GestureType =
   | 'tap'
@@ -43,6 +33,7 @@ export type GestureType =
 
 interface GestureCallbacks {
   onGesture: (gesture: GestureType) => void;
+  onHoldArmed?: () => void;
 }
 
 /** Minimum displacement (px) for a deliberate swipe */
@@ -51,12 +42,14 @@ const SWIPE_THRESHOLD = 50;
 const MULTI_TAP_WINDOW = 350;
 /** Debounce delay (ms) to confirm single or double tap */
 const TAP_DEBOUNCE_DELAY = 280;
-/** Hold duration (ms) to arm/trigger long-press */
-const LONG_PRESS_DELAY = 550;
-/** Auto-fire delay (ms) if user keeps 1 finger glued down after hold-armed cue */
-const LONG_PRESS_AUTO_FIRE_EXTRA = 800;
+/** Hold duration (ms) to arm 1-finger voice command or fire 2-finger settings */
+const LONG_PRESS_DELAY = 500;
+/** Extra hold duration (ms) before auto-firing 1-finger voice hold without release */
+const LONG_PRESS_AUTO_FIRE_EXTRA = 450;
 /** Maximum allowed movement (px) during a stationary hold or tap */
-const HOLD_JITTER_TOLERANCE = 48;
+const HOLD_JITTER_TOLERANCE = 52;
+/** Max lifetime (ms) before an orphaned touch session is considered stale */
+const STALE_SESSION_MS = 5000;
 
 interface TouchPoint {
   startX: number;
@@ -72,29 +65,36 @@ interface GestureSession {
   longPressFired: boolean;
   holdArmed: boolean;
   moved: boolean;
+  pointerActiveId: number | null;
 }
 
-/** Subtle Web Audio click-chime signaling hold threshold reached */
+/** Play crisp confirmation cue using the already-warm AudioContext first */
 function playHoldArmedCue(): void {
+  if (SpatialAudioEngine.playCueTone(560, 840, 0.12, 0.35)) {
+    return;
+  }
   try {
     const Ctor =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!Ctor) return;
     const ctx = new Ctor();
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = 'sine';
-    osc.frequency.setValueAtTime(520, ctx.currentTime);
-    osc.frequency.exponentialRampToValueAtTime(760, ctx.currentTime + 0.08);
+    osc.frequency.setValueAtTime(560, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(840, ctx.currentTime + 0.09);
     gain.gain.setValueAtTime(0.001, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.2, ctx.currentTime + 0.015);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.09);
+    gain.gain.exponentialRampToValueAtTime(0.28, ctx.currentTime + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.11);
     osc.connect(gain);
     gain.connect(ctx.destination);
     osc.start();
-    osc.stop(ctx.currentTime + 0.1);
-    setTimeout(() => ctx.close().catch(() => {}), 200);
+    osc.stop(ctx.currentTime + 0.12);
+    setTimeout(() => ctx.close().catch(() => {}), 250);
   } catch {
     // Non-fatal
   }
@@ -112,11 +112,18 @@ function tryVibrate(ms: number): void {
 
 export function useGestures(
   elementRef: React.RefObject<HTMLElement | null>,
-  callbacks: GestureCallbacks
+  callbacks: GestureCallbacks,
+  disabled = false
 ) {
-  // Always hold latest callback in a ref so parent state renders NEVER reset touch timers!
+  // Always hold latest callbacks & disabled state in refs so re-renders never cancel active timers
   const onGestureRef = useRef(callbacks.onGesture);
   onGestureRef.current = callbacks.onGesture;
+
+  const onHoldArmedRef = useRef(callbacks.onHoldArmed);
+  onHoldArmedRef.current = callbacks.onHoldArmed;
+
+  const disabledRef = useRef(disabled);
+  disabledRef.current = disabled;
 
   const sessionRef = useRef<GestureSession | null>(null);
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -139,93 +146,57 @@ export function useGestures(
     }
   }, []);
 
-  const handleTouchStart = useCallback(
-    (e: TouchEvent) => {
-      e.preventDefault();
-      const currentTouchCount = e.touches.length;
+  const resetAll = useCallback(() => {
+    clearHoldTimers();
+    if (tapDebounceTimerRef.current) {
+      clearTimeout(tapDebounceTimerRef.current);
+      tapDebounceTimerRef.current = null;
+    }
+    tapCountRef.current = 0;
+    sessionRef.current = null;
+  }, [clearHoldTimers]);
 
-      if (!sessionRef.current) {
-        const touchMap = new Map<number, TouchPoint>();
-        for (let i = 0; i < e.touches.length; i++) {
-          const t = e.touches[i];
-          touchMap.set(t.identifier, {
-            startX: t.clientX,
-            startY: t.clientY,
-            lastX: t.clientX,
-            lastY: t.clientY,
-          });
-        }
+  // Immediately clear any in-progress touch session if overlay/settings opens
+  useEffect(() => {
+    if (disabled) {
+      resetAll();
+    }
+  }, [disabled, resetAll]);
 
-        sessionRef.current = {
-          touches: touchMap,
-          startTime: Date.now(),
-          maxFingers: currentTouchCount,
-          longPressFired: false,
-          holdArmed: false,
-          moved: false,
-        };
-
-        clearHoldTimers();
-        longPressTimerRef.current = setTimeout(() => {
-          const session = sessionRef.current;
-          if (!session || session.longPressFired || session.moved) return;
-
-          if (session.maxFingers >= 2) {
-            session.longPressFired = true;
-            tryVibrate(65);
-            onGestureRef.current('two-finger-long-press');
-            return;
-          }
-
-          // 1-finger hold reached 550ms: give immediate cue & arm release-to-speak
-          // (firing on touchend guarantees valid Chrome UserActivation for getUserMedia/vibrate!)
-          session.holdArmed = true;
-          tryVibrate(55);
-          playHoldArmedCue();
-
-          autoFireTimerRef.current = setTimeout(() => {
-            const s = sessionRef.current;
-            if (s && s.holdArmed && !s.longPressFired && !s.moved) {
-              s.longPressFired = true;
-              s.holdArmed = false;
-              onGestureRef.current('long-press');
-            }
-          }, LONG_PRESS_AUTO_FIRE_EXTRA);
-        }, LONG_PRESS_DELAY);
-      } else {
-        const session = sessionRef.current;
-        for (let i = 0; i < e.touches.length; i++) {
-          const t = e.touches[i];
-          if (!session.touches.has(t.identifier)) {
-            session.touches.set(t.identifier, {
-              startX: t.clientX,
-              startY: t.clientY,
-              lastX: t.clientX,
-              lastY: t.clientY,
-            });
-          }
-        }
-        session.maxFingers = Math.max(session.maxFingers, currentTouchCount);
-      }
-    },
-    [clearHoldTimers]
-  );
-
-  const handleTouchMove = useCallback(
-    (e: TouchEvent) => {
-      e.preventDefault();
+  const startHoldTimer = useCallback(() => {
+    clearHoldTimers();
+    longPressTimerRef.current = setTimeout(() => {
       const session = sessionRef.current;
-      if (!session) return;
-
-      for (let i = 0; i < e.touches.length; i++) {
-        const t = e.touches[i];
-        const pt = session.touches.get(t.identifier);
-        if (pt) {
-          pt.lastX = t.clientX;
-          pt.lastY = t.clientY;
-        }
+      if (!session || session.longPressFired || session.moved || disabledRef.current) {
+        return;
       }
 
+      if (session.maxFingers >= 2) {
+        session.longPressFired = true;
+        tryVibrate(75);
+        onGestureRef.current('two-finger-long-press');
+        return;
+      }
+
+      // 1-finger hold reached 500ms: silence alerts, buzz + audible tick, and arm Voice Command
+      session.holdArmed = true;
+      onHoldArmedRef.current?.();
+      tryVibrate(80);
+      playHoldArmedCue();
+
+      autoFireTimerRef.current = setTimeout(() => {
+        const s = sessionRef.current;
+        if (s && s.holdArmed && !s.longPressFired && !s.moved && !disabledRef.current) {
+          s.longPressFired = true;
+          s.holdArmed = false;
+          onGestureRef.current('long-press');
+        }
+      }, LONG_PRESS_AUTO_FIRE_EXTRA);
+    }, LONG_PRESS_DELAY);
+  }, [clearHoldTimers]);
+
+  const checkSessionDisplacement = useCallback(
+    (session: GestureSession) => {
       let maxDisplacement = 0;
       session.touches.forEach((pt) => {
         const d = Math.hypot(pt.lastX - pt.startX, pt.lastY - pt.startY);
@@ -241,22 +212,11 @@ export function useGestures(
     [clearHoldTimers]
   );
 
-  const handleTouchEnd = useCallback(
-    (e: TouchEvent) => {
-      e.preventDefault();
+  const finalizeSession = useCallback(
+    (session: GestureSession) => {
+      if (disabledRef.current) return;
 
-      // Wait until all fingers lift off
-      if (e.touches.length > 0) {
-        return;
-      }
-
-      clearHoldTimers();
-
-      const session = sessionRef.current;
-      sessionRef.current = null;
-      if (!session) return;
-
-      // 1-finger hold was armed and user just lifted -> trigger immediately inside touchend!
+      // 1-finger hold was armed and user just lifted -> trigger immediately inside user release!
       if (session.holdArmed && !session.longPressFired) {
         tapCountRef.current = 0;
         if (tapDebounceTimerRef.current) clearTimeout(tapDebounceTimerRef.current);
@@ -300,23 +260,35 @@ export function useGestures(
         const isHorizontal = Math.abs(avgDx) > Math.abs(avgDy);
 
         if (fingers >= 3) {
-          if (isHorizontal) {
-            onGestureRef.current(avgDx > 0 ? 'three-finger-swipe-right' : 'three-finger-swipe-left');
-          } else {
-            onGestureRef.current(avgDy > 0 ? 'three-finger-swipe-down' : 'three-finger-swipe-up');
-          }
+          onGestureRef.current(
+            isHorizontal
+              ? avgDx > 0
+                ? 'three-finger-swipe-right'
+                : 'three-finger-swipe-left'
+              : avgDy > 0
+                ? 'three-finger-swipe-down'
+                : 'three-finger-swipe-up'
+          );
         } else if (fingers === 2) {
-          if (isHorizontal) {
-            onGestureRef.current(avgDx > 0 ? 'two-finger-swipe-right' : 'two-finger-swipe-left');
-          } else {
-            onGestureRef.current(avgDy > 0 ? 'two-finger-swipe-down' : 'two-finger-swipe-up');
-          }
+          onGestureRef.current(
+            isHorizontal
+              ? avgDx > 0
+                ? 'two-finger-swipe-right'
+                : 'two-finger-swipe-left'
+              : avgDy > 0
+                ? 'two-finger-swipe-down'
+                : 'two-finger-swipe-up'
+          );
         } else {
-          if (isHorizontal) {
-            onGestureRef.current(avgDx > 0 ? 'swipe-right' : 'swipe-left');
-          } else {
-            onGestureRef.current(avgDy > 0 ? 'swipe-down' : 'swipe-up');
-          }
+          onGestureRef.current(
+            isHorizontal
+              ? avgDx > 0
+                ? 'swipe-right'
+                : 'swipe-left'
+              : avgDy > 0
+                ? 'swipe-down'
+                : 'swipe-up'
+          );
         }
         return;
       }
@@ -396,7 +368,106 @@ export function useGestures(
         }, TAP_DEBOUNCE_DELAY);
       }
     },
-    [clearHoldTimers]
+    []
+  );
+
+  // ---- Touch Handlers (Mobile Touchscreens) ----
+  const handleTouchStart = useCallback(
+    (e: TouchEvent) => {
+      if (disabledRef.current) return;
+      e.preventDefault();
+      void SpatialAudioEngine.resume();
+
+      const currentTouchCount = e.touches.length;
+
+      // Guard against orphaned sessions (e.g. OS stole a previous touchend without touchcancel)
+      if (
+        sessionRef.current &&
+        (currentTouchCount <= e.changedTouches.length ||
+          Date.now() - sessionRef.current.startTime > STALE_SESSION_MS)
+      ) {
+        clearHoldTimers();
+        sessionRef.current = null;
+      }
+
+      if (!sessionRef.current) {
+        const touchMap = new Map<number, TouchPoint>();
+        for (let i = 0; i < e.touches.length; i++) {
+          const t = e.touches[i];
+          touchMap.set(t.identifier, {
+            startX: t.clientX,
+            startY: t.clientY,
+            lastX: t.clientX,
+            lastY: t.clientY,
+          });
+        }
+
+        sessionRef.current = {
+          touches: touchMap,
+          startTime: Date.now(),
+          maxFingers: currentTouchCount,
+          longPressFired: false,
+          holdArmed: false,
+          moved: false,
+          pointerActiveId: null,
+        };
+
+        startHoldTimer();
+      } else {
+        const session = sessionRef.current;
+        for (let i = 0; i < e.touches.length; i++) {
+          const t = e.touches[i];
+          if (!session.touches.has(t.identifier)) {
+            session.touches.set(t.identifier, {
+              startX: t.clientX,
+              startY: t.clientY,
+              lastX: t.clientX,
+              lastY: t.clientY,
+            });
+          }
+        }
+        session.maxFingers = Math.max(session.maxFingers, currentTouchCount);
+      }
+    },
+    [clearHoldTimers, startHoldTimer]
+  );
+
+  const handleTouchMove = useCallback(
+    (e: TouchEvent) => {
+      if (disabledRef.current) return;
+      e.preventDefault();
+      const session = sessionRef.current;
+      if (!session) return;
+
+      for (let i = 0; i < e.touches.length; i++) {
+        const t = e.touches[i];
+        const pt = session.touches.get(t.identifier);
+        if (pt) {
+          pt.lastX = t.clientX;
+          pt.lastY = t.clientY;
+        }
+      }
+
+      checkSessionDisplacement(session);
+    },
+    [checkSessionDisplacement]
+  );
+
+  const handleTouchEnd = useCallback(
+    (e: TouchEvent) => {
+      e.preventDefault();
+      if (e.touches.length > 0) {
+        return;
+      }
+
+      clearHoldTimers();
+      const session = sessionRef.current;
+      sessionRef.current = null;
+      if (!session) return;
+
+      finalizeSession(session);
+    },
+    [clearHoldTimers, finalizeSession]
   );
 
   const handleTouchCancel = useCallback(() => {
@@ -404,11 +475,80 @@ export function useGestures(
     sessionRef.current = null;
     clearHoldTimers();
 
-    // If Android OEM long-press contextmenu caused touchcancel AFTER hold was armed, still fire!
-    if (session && session.holdArmed && !session.longPressFired) {
+    if (session && session.holdArmed && !session.longPressFired && !disabledRef.current) {
+      tryVibrate(45);
       onGestureRef.current('long-press');
     }
   }, [clearHoldTimers]);
+
+  // ---- Non-Touch Pointer Handlers (Desktop Mouse / Trackpad / Stylus testing) ----
+  const handlePointerDown = useCallback(
+    (e: PointerEvent) => {
+      if (disabledRef.current || e.pointerType === 'touch' || e.button !== 0) return;
+      void SpatialAudioEngine.resume();
+
+      clearHoldTimers();
+      const touchMap = new Map<number, TouchPoint>();
+      touchMap.set(e.pointerId, {
+        startX: e.clientX,
+        startY: e.clientY,
+        lastX: e.clientX,
+        lastY: e.clientY,
+      });
+
+      sessionRef.current = {
+        touches: touchMap,
+        startTime: Date.now(),
+        maxFingers: 1,
+        longPressFired: false,
+        holdArmed: false,
+        moved: false,
+        pointerActiveId: e.pointerId,
+      };
+
+      startHoldTimer();
+    },
+    [clearHoldTimers, startHoldTimer]
+  );
+
+  const handlePointerMove = useCallback(
+    (e: PointerEvent) => {
+      if (disabledRef.current || e.pointerType === 'touch') return;
+      const session = sessionRef.current;
+      if (!session || session.pointerActiveId !== e.pointerId) return;
+
+      const pt = session.touches.get(e.pointerId);
+      if (pt) {
+        pt.lastX = e.clientX;
+        pt.lastY = e.clientY;
+        checkSessionDisplacement(session);
+      }
+    },
+    [checkSessionDisplacement]
+  );
+
+  const handlePointerUp = useCallback(
+    (e: PointerEvent) => {
+      if (e.pointerType === 'touch') return;
+      const session = sessionRef.current;
+      if (!session || session.pointerActiveId !== e.pointerId) return;
+
+      clearHoldTimers();
+      sessionRef.current = null;
+      finalizeSession(session);
+    },
+    [clearHoldTimers, finalizeSession]
+  );
+
+  const handlePointerCancel = useCallback(
+    (e: PointerEvent) => {
+      if (e.pointerType === 'touch') return;
+      const session = sessionRef.current;
+      if (!session || session.pointerActiveId !== e.pointerId) return;
+      handleTouchCancel();
+    },
+    [handleTouchCancel]
+  );
 
   useEffect(() => {
     const el = elementRef.current;
@@ -418,14 +558,32 @@ export function useGestures(
     el.addEventListener('touchend', handleTouchEnd, { passive: false });
     el.addEventListener('touchmove', handleTouchMove, { passive: false });
     el.addEventListener('touchcancel', handleTouchCancel, { passive: false });
+    el.addEventListener('pointerdown', handlePointerDown);
+    el.addEventListener('pointermove', handlePointerMove);
+    el.addEventListener('pointerup', handlePointerUp);
+    el.addEventListener('pointercancel', handlePointerCancel);
 
     return () => {
       el.removeEventListener('touchstart', handleTouchStart);
       el.removeEventListener('touchend', handleTouchEnd);
       el.removeEventListener('touchmove', handleTouchMove);
       el.removeEventListener('touchcancel', handleTouchCancel);
-      if (tapDebounceTimerRef.current) clearTimeout(tapDebounceTimerRef.current);
-      clearHoldTimers();
+      el.removeEventListener('pointerdown', handlePointerDown);
+      el.removeEventListener('pointermove', handlePointerMove);
+      el.removeEventListener('pointerup', handlePointerUp);
+      el.removeEventListener('pointercancel', handlePointerCancel);
+      resetAll();
     };
-  }, [elementRef, handleTouchStart, handleTouchEnd, handleTouchMove, handleTouchCancel, clearHoldTimers]);
+  }, [
+    elementRef,
+    handleTouchStart,
+    handleTouchEnd,
+    handleTouchMove,
+    handleTouchCancel,
+    handlePointerDown,
+    handlePointerMove,
+    handlePointerUp,
+    handlePointerCancel,
+    resetAll,
+  ]);
 }

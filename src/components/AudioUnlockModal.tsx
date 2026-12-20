@@ -52,7 +52,7 @@ export function AudioUnlockModal({
           }`}
         >
           <span className="w-2 h-2 rounded-full bg-amber-500 animate-ping" />
-          <span>Spatial AI Navigator</span>
+          <span>Spatial AI Navigator · v2.5</span>
         </div>
 
         {/* Quick Theme Switcher Button */}

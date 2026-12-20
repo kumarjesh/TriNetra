@@ -277,7 +277,7 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
                   isDark ? 'text-slate-400' : 'text-slate-500'
                 }`}
               >
-                Configure Google AI scene descriptions, assistive tools, and audio
+                Configure Google AI scene descriptions, assistive tools, and audio · v2.5
               </p>
             </div>
           </div>

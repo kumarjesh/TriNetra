@@ -59,21 +59,27 @@ interface SpeechRecognitionLike {
   abort(): void;
 }
 
-/** Play crisp ready/done audio tone without long verbal preamble */
+/** Play crisp ready/done audio tone using the already-unlocked SpatialAudioEngine first */
 function playToneChime(startFreq: number, endFreq: number): void {
+  if (SpatialAudioEngine.playCueTone(startFreq, endFreq, 0.14, 0.34)) {
+    return;
+  }
   try {
     const Ctor =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!Ctor) return;
     const ctx = new Ctor();
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = 'sine';
     osc.frequency.setValueAtTime(startFreq, ctx.currentTime);
     osc.frequency.exponentialRampToValueAtTime(endFreq, ctx.currentTime + 0.11);
     gain.gain.setValueAtTime(0.001, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.24, ctx.currentTime + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.28, ctx.currentTime + 0.02);
     gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.14);
     osc.connect(gain);
     gain.connect(ctx.destination);
