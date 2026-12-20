@@ -6,7 +6,7 @@
 // directional haptics, Google Gemini Multimodal Scene Intelligence,
 // text/sign OCR, light pitch detector, and target finding beacon.
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { CameraFeed } from './components/CameraFeed';
 import { HUDOverlay } from './components/HUDOverlay';
 import { GesturePad } from './components/GesturePad';
@@ -93,6 +93,7 @@ export function App() {
   // Detection & metrics for HUD / Debug canvas
   const [rawDetections, setRawDetections] = useState<RawDetection[]>([]);
   const [trackedObjects, setTrackedObjects] = useState<TrackedObject[]>([]);
+  const trackedObjectsRef = useRef<TrackedObject[]>([]);
   const [alertLog, setAlertLog] = useState<AlertLogEntry[]>([]);
   const [performance, setPerformance] = useState<PerformanceMetrics>(() =>
     PerformanceMonitor.getMetrics()
@@ -202,6 +203,7 @@ export function App() {
       });
 
       VisionPipeline.onTrackedObjects((objects) => {
+        trackedObjectsRef.current = objects;
         setTrackedObjects(objects);
         AlertPolicyEngine.evaluate(objects);
 
@@ -428,9 +430,10 @@ export function App() {
     setIsAnalyzingScene(true);
     SpeechEngine.speak(getPhrase(lang, 'analyzing_scene'), 'HIGH');
 
+    const latestObjects = trackedObjectsRef.current;
     const objectsSummary =
-      trackedObjects.length > 0
-        ? trackedObjects.map((o) => `${o.class} ${o.proximityBand.toLowerCase()}`).join(', ')
+      latestObjects.length > 0
+        ? latestObjects.map((o) => `${o.class} ${o.proximityBand.toLowerCase()}`).join(', ')
         : getPhrase(lang, 'clear');
 
     try {
@@ -441,7 +444,7 @@ export function App() {
     } finally {
       setIsAnalyzingScene(false);
     }
-  }, [captureFrame, isAnalyzingScene, trackedObjects]);
+  }, [captureFrame, isAnalyzingScene]);
 
   // 2. Toggle Text Reader (OCR)
   const handleToggleTextReader = useCallback(() => {
