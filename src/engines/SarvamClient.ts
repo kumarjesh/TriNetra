@@ -73,7 +73,8 @@ class SarvamClientImpl {
     if (!this.isOnline()) return false;
     try {
       const res = await fetch('/api/sarvam-tts', { method: 'GET' });
-      if (!res.ok) {
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('application/json')) {
         this.serverProxyConfigured = false;
         return false;
       }
@@ -178,7 +179,8 @@ class SarvamClientImpl {
       'language_code',
       preferredLang ? getLanguageMeta(preferredLang).sarvamCode : 'unknown'
     );
-    form.append('keyterms', JSON.stringify(NAVIGATION_KEYTERMS));
+    // Note: Intentionally omit `keyterms` here because saaras:v4 biases low-SNR clips
+    // toward outputting keyterms even on empty background noise.
 
     try {
       const endpoint = apiKey ? SARVAM_STT_ENDPOINT : '/api/sarvam-stt';

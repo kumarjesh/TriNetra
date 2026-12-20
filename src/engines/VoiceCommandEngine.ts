@@ -2,22 +2,31 @@
 // TriNetra — Hybrid Voice Command Engine
 // ============================================================
 // Blind-first Push-to-Talk voice command capture with:
-// 1. Speech-before-mic gating (never transcribes TriNetra's own voice)
-// 2. Real-time RMS Voice Activity Detection (auto-stops 1.1s after silence)
-// 3. Immediate mic stream teardown so Bluetooth snaps back to A2DP 3D sonar
-// 4. Dual-path STT: Sarvam AI Saaras v4 (`codemix` Indic) -> Browser SpeechRecognition fallback
+// 1. Instant mic activation inside user gesture (no blocking TTS delay!)
+// 2. Crisp rising chime + haptic confirmation (never transcribes own TTS)
+// 3. Adaptive RMS Voice Activity Detection + "Tap again to finish" support
+// 4. Immediate mic teardown so Bluetooth returns to stereo A2DP sonar
+// 5. Dual-path STT: Sarvam AI Saaras v4 -> Browser SpeechRecognition fallback
 
 import { SarvamClient } from './SarvamClient';
 import { SpeechEngine } from './SpeechEngine';
 import { SpatialAudioEngine } from './SpatialAudioEngine';
 import { HapticsEngine } from './HapticsEngine';
 import { SettingsStore } from './SettingsStore';
-import { getLanguageMeta, getPhrase } from '../i18n/IndicTranslations';
+import { getLanguageMeta } from '../i18n/IndicTranslations';
 import type { SupportedLanguage } from '../types';
 
+export type VoiceCaptureStatus =
+  | 'OK'
+  | 'NO_SPEECH'
+  | 'PERMISSION_DENIED'
+  | 'UNAVAILABLE'
+  | 'CANCELLED';
+
 export interface VoiceCaptureResult {
-  transcript: string;
-  source: 'sarvam' | 'browser';
+  status: VoiceCaptureStatus;
+  transcript?: string;
+  source?: 'sarvam' | 'browser';
 }
 
 interface SpeechRecognitionAlternativeLike {
@@ -50,7 +59,7 @@ interface SpeechRecognitionLike {
   abort(): void;
 }
 
-/** Play gentle rising/falling chime to indicate mic opened/closed without verbal clutter */
+/** Play crisp ready/done audio tone without long verbal preamble */
 function playToneChime(startFreq: number, endFreq: number): void {
   try {
     const Ctor =
@@ -64,13 +73,13 @@ function playToneChime(startFreq: number, endFreq: number): void {
     osc.frequency.setValueAtTime(startFreq, ctx.currentTime);
     osc.frequency.exponentialRampToValueAtTime(endFreq, ctx.currentTime + 0.11);
     gain.gain.setValueAtTime(0.001, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.22, ctx.currentTime + 0.02);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.13);
+    gain.gain.exponentialRampToValueAtTime(0.24, ctx.currentTime + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.14);
     osc.connect(gain);
     gain.connect(ctx.destination);
     osc.start();
-    osc.stop(ctx.currentTime + 0.14);
-    setTimeout(() => ctx.close().catch(() => {}), 250);
+    osc.stop(ctx.currentTime + 0.15);
+    setTimeout(() => ctx.close().catch(() => {}), 260);
   } catch {
     // Non-fatal
   }
@@ -110,7 +119,7 @@ function encodeWav16k(samples: Float32Array, sampleRate = 16000): Blob {
   return new Blob([view], { type: 'audio/wav' });
 }
 
-/** Convert any browser-recorded blob into clean 16kHz mono WAV for Sarvam Saaras v4 */
+/** Convert recorded audio blob into clean 16kHz mono WAV for Sarvam Saaras v4 */
 async function convertBlobToWav16k(rawBlob: Blob): Promise<Blob> {
   try {
     const Ctor =
@@ -142,6 +151,7 @@ class VoiceCommandEngineImpl {
   private listening = false;
   private activeStream: MediaStream | null = null;
   private activeRecognition: SpeechRecognitionLike | null = null;
+  private stopEarlyResolver: (() => void) | null = null;
   private onStateChange: ((listening: boolean) => void) | null = null;
 
   onListeningChange(cb: (listening: boolean) => void): void {
@@ -157,7 +167,27 @@ class VoiceCommandEngineImpl {
     this.onStateChange?.(val);
   }
 
+  /** Triggered if user taps Voice button a second time to submit early */
+  finishEarly(): boolean {
+    if (!this.listening) return false;
+    if (this.stopEarlyResolver) {
+      this.stopEarlyResolver();
+      this.stopEarlyResolver = null;
+      return true;
+    }
+    if (this.activeRecognition) {
+      try {
+        this.activeRecognition.stop();
+      } catch {
+        // ignore
+      }
+      return true;
+    }
+    return false;
+  }
+
   cancel(): void {
+    this.stopEarlyResolver = null;
     if (this.activeRecognition) {
       try {
         this.activeRecognition.abort();
@@ -174,59 +204,78 @@ class VoiceCommandEngineImpl {
   }
 
   /**
-   * Capture a spoken voice command safely:
-   * - Stops ongoing TTS/sonar first so TriNetra never hears itself
+   * Capture a spoken voice command immediately inside user gesture:
+   * - Stops ongoing TTS/sonar synchronously so TriNetra never hears itself
+   * - Activates listening state & rising chime in <10ms
    * - Uses Sarvam Saaras v4 when configured & online, or browser SpeechRecognition fallback
    */
-  async listenForCommand(lang: SupportedLanguage): Promise<VoiceCaptureResult | null> {
+  async listenForCommand(lang: SupportedLanguage): Promise<VoiceCaptureResult> {
     if (this.listening) {
-      this.cancel();
-      return null;
+      this.finishEarly();
+      return { status: 'CANCELLED' };
     }
 
-    // 1. Pause active sonar and finish speaking short "Listening" cue BEFORE opening mic
+    // Stop speech + sonar synchronously (DO NOT wait 4.5s for TTS onend or user gesture expires!)
+    SpeechEngine.cancel();
     SpatialAudioEngine.stopAll();
     HapticsEngine.pulse(55);
-    await SpeechEngine.speakAndWait(getPhrase(lang, 'listening_command'), 'CRITICAL_INTERRUPT');
 
     this.setListening(true);
     playToneChime(660, 990);
 
     try {
-      const sarvamReady =
+      // Check key synchronously first so we preserve user activation whenever possible
+      const hasDirectSarvam =
         SarvamClient.isOnline() &&
         SettingsStore.get('voiceEngine') !== 'SYSTEM' &&
-        (await SarvamClient.isConfigured());
+        SarvamClient.hasDirectKey();
 
-      if (sarvamReady) {
-        const sarvamTranscript = await this.captureAndTranscribeWithSarvam(lang);
-        if (sarvamTranscript) {
+      const canCheckProxy =
+        !hasDirectSarvam &&
+        SarvamClient.isOnline() &&
+        SettingsStore.get('voiceEngine') !== 'SYSTEM';
+
+      const useSarvam =
+        hasDirectSarvam || (canCheckProxy && (await SarvamClient.isServerProxyConfigured()));
+
+      if (useSarvam) {
+        const sarvamResult = await this.captureAndTranscribeWithSarvam(lang);
+        if (sarvamResult.status === 'OK') {
           playToneChime(880, 580);
-          return { transcript: sarvamTranscript, source: 'sarvam' };
+          return sarvamResult;
+        }
+        if (sarvamResult.status === 'PERMISSION_DENIED') {
+          playToneChime(440, 260);
+          return sarvamResult;
+        }
+        // If Sarvam failed network/empty or unsupported MediaRecorder, try browser SpeechRecognition
+        if (sarvamResult.status === 'NO_SPEECH') {
+          playToneChime(440, 260);
+          return sarvamResult;
         }
       }
 
-      // Fallback: Native Browser SpeechRecognition
-      const browserTranscript = await this.captureWithBrowserRecognition(lang);
-      if (browserTranscript) {
+      // Fallback: Native Browser SpeechRecognition (try active lang, retry en-IN if unsupported)
+      const browserResult = await this.captureWithBrowserRecognition(lang);
+      if (browserResult.status === 'OK') {
         playToneChime(880, 580);
-        return { transcript: browserTranscript, source: 'browser' };
+        return browserResult;
       }
 
       playToneChime(440, 260);
-      return null;
+      return browserResult;
     } finally {
       this.cancel();
     }
   }
 
   /**
-   * Records mic with RMS energy Voice Activity auto-stop (~1.1s trailing silence, 6s max),
+   * Records mic with adaptive RMS Voice Activity auto-stop (~1.1s trailing silence, 6s max),
    * then immediately releases mic hardware so Bluetooth returns to stereo A2DP.
    */
-  private async captureAndTranscribeWithSarvam(lang: SupportedLanguage): Promise<string | null> {
+  private async captureAndTranscribeWithSarvam(lang: SupportedLanguage): Promise<VoiceCaptureResult> {
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-      return null;
+      return { status: 'UNAVAILABLE' };
     }
 
     let stream: MediaStream | null = null;
@@ -260,17 +309,42 @@ class VoiceCommandEngineImpl {
 
       recorder.start(150);
 
-      // Client-side RMS VAD loop to auto-stop once user finishes speaking
+      let heardSpeech = false;
+      let maxRms = 0;
+
+      // Client-side RMS VAD loop + tap-again finishEarly hook
       await new Promise<void>((resolve) => {
+        let finished = false;
+        let poll: ReturnType<typeof setInterval> | null = null;
+        let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+        const done = () => {
+          if (finished) return;
+          finished = true;
+          this.stopEarlyResolver = null;
+          if (poll) clearInterval(poll);
+          if (fallbackTimer) clearTimeout(fallbackTimer);
+          resolve();
+        };
+
+        this.stopEarlyResolver = done;
+
         const Ctor =
           window.AudioContext ||
           (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
         if (!Ctor) {
-          setTimeout(resolve, 4000);
+          fallbackTimer = setTimeout(() => {
+            heardSpeech = true;
+            maxRms = 0.02;
+            done();
+          }, 3800);
           return;
         }
 
         vadCtx = new Ctor();
+        if (vadCtx.state === 'suspended') {
+          vadCtx.resume().catch(() => {});
+        }
         const source = vadCtx.createMediaStreamSource(stream!);
         const analyser = vadCtx.createAnalyser();
         analyser.fftSize = 512;
@@ -278,13 +352,11 @@ class VoiceCommandEngineImpl {
 
         const timeData = new Float32Array(analyser.fftSize);
         const startedAt = Date.now();
-        let heardSpeech = false;
         let lastSpeechAt = startedAt;
 
-        const poll = setInterval(() => {
+        poll = setInterval(() => {
           if (!this.listening || recorder.state !== 'recording') {
-            clearInterval(poll);
-            resolve();
+            done();
             return;
           }
 
@@ -294,9 +366,11 @@ class VoiceCommandEngineImpl {
             sumSq += timeData[i] * timeData[i];
           }
           const rms = Math.sqrt(sumSq / timeData.length);
+          if (rms > maxRms) maxRms = rms;
           const now = Date.now();
 
-          if (rms > 0.018) {
+          // Ignore first 180ms so startup click/chime tail never counts as spoken command
+          if (now - startedAt > 180 && rms > 0.007) {
             heardSpeech = true;
             lastSpeechAt = now;
           }
@@ -305,14 +379,13 @@ class VoiceCommandEngineImpl {
           const silenceElapsed = now - lastSpeechAt;
 
           if (
-            totalElapsed >= 6000 ||
-            (heardSpeech && silenceElapsed >= 1100 && totalElapsed >= 1200) ||
-            (!heardSpeech && totalElapsed >= 3800)
+            totalElapsed >= 6500 ||
+            (heardSpeech && silenceElapsed >= 1100 && totalElapsed >= 1100) ||
+            (!heardSpeech && totalElapsed >= 4200)
           ) {
-            clearInterval(poll);
-            resolve();
+            done();
           }
-        }, 80);
+        }, 70);
       });
 
       if (recorder.state === 'recording') {
@@ -328,14 +401,27 @@ class VoiceCommandEngineImpl {
         vadCtx = null;
       }
 
-      if (rawBlob.size < 800) return null;
+      if (rawBlob.size < 800 || (!heardSpeech && maxRms < 0.005)) {
+        return { status: 'NO_SPEECH' };
+      }
 
       const wavBlob = await convertBlobToWav16k(rawBlob);
-      const res = await SarvamClient.speechToText(wavBlob, lang, 'codemix');
-      return res?.transcript || null;
-    } catch {
-      return null;
+      // Pass preferredLang=undefined ('unknown') so code-mixed English & Indic both transcribe accurately
+      const res = await SarvamClient.speechToText(wavBlob, undefined, 'codemix');
+      if (!res?.transcript) {
+        return { status: 'UNAVAILABLE' };
+      }
+      return { status: 'OK', transcript: res.transcript, source: 'sarvam' };
+    } catch (err) {
+      if (
+        err instanceof DOMException &&
+        (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')
+      ) {
+        return { status: 'PERMISSION_DENIED' };
+      }
+      return { status: 'UNAVAILABLE' };
     } finally {
+      this.stopEarlyResolver = null;
       if (stream) {
         stream.getTracks().forEach((t) => t.stop());
       }
@@ -346,7 +432,7 @@ class VoiceCommandEngineImpl {
     }
   }
 
-  private captureWithBrowserRecognition(lang: SupportedLanguage): Promise<string | null> {
+  private async captureWithBrowserRecognition(lang: SupportedLanguage): Promise<VoiceCaptureResult> {
     const win = window as unknown as {
       SpeechRecognition?: new () => SpeechRecognitionLike;
       webkitSpeechRecognition?: new () => SpeechRecognitionLike;
@@ -354,24 +440,46 @@ class VoiceCommandEngineImpl {
     const RecCtor = win.SpeechRecognition || win.webkitSpeechRecognition;
 
     if (!RecCtor) {
-      return Promise.resolve(null);
+      return { status: 'UNAVAILABLE' };
     }
 
+    const primaryLocale = getLanguageMeta(lang).bcp47;
+    const firstAttempt = await this.runSingleRecognition(RecCtor, primaryLocale);
+
+    // Retry once in Indian English if browser lacks the selected Indic pack
+    if (
+      firstAttempt.status === 'UNAVAILABLE' &&
+      primaryLocale !== 'en-IN' &&
+      primaryLocale !== 'en-US'
+    ) {
+      return this.runSingleRecognition(RecCtor, 'en-IN');
+    }
+
+    return firstAttempt;
+  }
+
+  private runSingleRecognition(
+    RecCtor: new () => SpeechRecognitionLike,
+    locale: string
+  ): Promise<VoiceCaptureResult> {
     return new Promise((resolve) => {
       const rec = new RecCtor();
       this.activeRecognition = rec;
-      rec.lang = getLanguageMeta(lang).bcp47;
+      rec.lang = locale;
       rec.continuous = false;
-      rec.interimResults = false;
+      rec.interimResults = true;
       rec.maxAlternatives = 1;
 
+      let latestTranscript = '';
       let settled = false;
-      const finish = (val: string | null) => {
+      let sawError: VoiceCaptureStatus | null = null;
+
+      const finish = (result: VoiceCaptureResult) => {
         if (settled) return;
         settled = true;
         this.activeRecognition = null;
         clearTimeout(timeout);
-        resolve(val);
+        resolve(result);
       };
 
       const timeout = setTimeout(() => {
@@ -380,26 +488,53 @@ class VoiceCommandEngineImpl {
         } catch {
           // ignore
         }
-        finish(null);
+        if (latestTranscript) {
+          finish({ status: 'OK', transcript: latestTranscript, source: 'browser' });
+        } else {
+          finish({ status: 'NO_SPEECH' });
+        }
       }, 6500);
 
       rec.onresult = (e: SpeechRecognitionEventLike) => {
-        const transcript = e.results?.[0]?.[0]?.transcript?.trim() || null;
-        finish(transcript);
+        let combined = '';
+        for (let i = 0; i < e.results.length; i++) {
+          const item = e.results[i];
+          if (item?.[0]?.transcript) {
+            combined += item[0].transcript + ' ';
+          }
+          if (item?.isFinal && item?.[0]?.transcript) {
+            const finalText = item[0].transcript.trim();
+            if (finalText) {
+              finish({ status: 'OK', transcript: finalText, source: 'browser' });
+              return;
+            }
+          }
+        }
+        latestTranscript = combined.trim();
       };
 
-      rec.onerror = () => {
-        finish(null);
+      rec.onerror = (e: SpeechRecognitionErrorEventLike) => {
+        if (e?.error === 'not-allowed' || e?.error === 'service-not-allowed') {
+          sawError = 'PERMISSION_DENIED';
+        } else if (e?.error === 'no-speech' || e?.error === 'aborted') {
+          sawError = 'NO_SPEECH';
+        } else {
+          sawError = 'UNAVAILABLE';
+        }
       };
 
       rec.onend = () => {
-        finish(null);
+        if (latestTranscript) {
+          finish({ status: 'OK', transcript: latestTranscript, source: 'browser' });
+        } else {
+          finish({ status: sawError || 'NO_SPEECH' });
+        }
       };
 
       try {
         rec.start();
       } catch {
-        finish(null);
+        finish({ status: 'UNAVAILABLE' });
       }
     });
   }

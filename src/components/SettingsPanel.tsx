@@ -69,7 +69,15 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
     if (!isOpen) return;
     void IndicTtsEngine.getCachedPhraseCount(settings.language).then(setCachedPhraseCount);
     void SarvamClient.isServerProxyConfigured().then(setSarvamProxyActive);
-  }, [isOpen, settings.language]);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        SpeechEngine.speak(getPhrase(settings.language || 'hi', 'settings_closed'), 'CRITICAL_INTERRUPT');
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, settings.language, onClose]);
 
   if (!isOpen) return null;
 

@@ -48,7 +48,12 @@ export default defineConfig({
       workbox: {
         maximumFileSizeToCacheInBytes: 35 * 1024 * 1024,
         globPatterns: ['**/*.{js,css,html,ico,png,svg,json}'],
+        navigateFallbackDenylist: [/^\/api/],
         runtimeCaching: [
+          {
+            urlPattern: /^\/api\/.*/i,
+            handler: 'NetworkOnly',
+          },
           {
             urlPattern: /.*\.(?:onnx|wasm)$/i,
             handler: 'CacheFirst',

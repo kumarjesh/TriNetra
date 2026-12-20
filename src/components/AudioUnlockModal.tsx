@@ -27,8 +27,15 @@ export function AudioUnlockModal({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="TriNetra Activation Screen. Tap anywhere to begin navigation."
+      aria-label="TriNetra Activation Screen. Tap anywhere or press Enter to begin navigation."
+      tabIndex={0}
       onClick={!isInitializing ? onUnlock : undefined}
+      onKeyDown={(e) => {
+        if (!isInitializing && (e.key === 'Enter' || e.key === ' ')) {
+          e.preventDefault();
+          onUnlock();
+        }
+      }}
       className={`fixed inset-0 z-50 flex flex-col items-center justify-between p-6 cursor-pointer select-none transition-colors duration-300 ${
         isDark
           ? 'bg-[#090A0F] text-slate-100'

@@ -65,12 +65,30 @@ const TARGET_PATTERNS: Array<[FindTargetType, RegExp]> = [
   ['person', /\b(person|people|human|someone)\b|व्यक्ति|आदमी|इंसान|ವ್ಯಕ್ತಿ|நபர்|వ్యక్తి|ব্যক্তি|व्यक्ती/i],
 ];
 
-/** Extract decimal or integer number from spoken text */
+/** Extract decimal or integer number from spoken text (including English/Hindi/Kannada words) */
 function extractFirstNumber(text: string): number | null {
-  const normalized = text
-    .replace(/one point /gi, '1.')
-    .replace(/zero point /gi, '0.')
-    .replace(/point /gi, '.');
+  const tokenMap: Array<[string[], string]> = [
+    [['zero', 'शून्य', 'ಸೊನ್ನೆ'], '0'],
+    [['one', 'एक', 'ಒಂದು'], '1'],
+    [['two', 'दो', 'ಎರಡು'], '2'],
+    [['three', 'तीन', 'ಮೂರು'], '3'],
+    [['four', 'चार', 'ನಾಲ್ಕು'], '4'],
+    [['five', 'पांच', 'पाँच', 'ಐದು'], '5'],
+    [['six', 'छह', 'छे', 'ಆರು'], '6'],
+    [['seven', 'सात', 'ಏಳು'], '7'],
+    [['eight', 'आठ', 'ಎಂಟು'], '8'],
+    [['nine', 'नौ', 'ಒಂಬತ್ತು'], '9'],
+  ];
+
+  let normalized = ` ${text} `;
+  for (const [words, digit] of tokenMap) {
+    const escaped = words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+    normalized = normalized.replace(new RegExp(`(^|\\s)(?:${escaped})(?=$|\\s)`, 'gi'), `$1${digit}`);
+  }
+  normalized = normalized
+    .replace(/\s*(point|dot|दशमलव|पॉइंट|ಪಾಯಿಂಟ್)\s*/gi, '.')
+    .replace(/(\d)\s*\.\s*(\d)/g, '$1.$2');
+
   const match = normalized.match(/\d+(?:\.\d+)?/);
   if (!match) return null;
   const val = parseFloat(match[0]);
@@ -106,7 +124,10 @@ export function parseVoiceCommand(rawTranscript: string): ParsedVoiceIntent | nu
     if (/\bfind|target/i.test(text)) return { type: 'STOP_FIND_TARGET' };
     return { type: 'SCANNING', state: 'pause' };
   }
-  if (/\b(resume|start scanning|continue scanning|begin scanning)\b|चालू करो|शुरू करो|ಪ್ರಾರಂಭಿಸಿ/i.test(text)) {
+  if (/\b(resume|start scanning|start scan|continue scanning|begin scanning)\b|चालू करो|शुरू करो|ಪ್ರಾರಂಭಿಸಿ/i.test(text)) {
+    return { type: 'SCANNING', state: 'start' };
+  }
+  if (/^(start|resume|scan|enter)$/i.test(lower)) {
     return { type: 'SCANNING', state: 'start' };
   }
 
@@ -279,9 +300,12 @@ export function parseVoiceCommand(rawTranscript: string): ParsedVoiceIntent | nu
     return { type: 'DESCRIBE_SCENE' };
   }
 
-  // 18. Short "stop" fallback
+  // 18. Short "stop" or "help" fallback
   if (lower === 'stop' || lower === 'halt' || lower === 'wait') {
     return { type: 'SCANNING', state: 'pause' };
+  }
+  if (lower === 'help' || lower === 'commands') {
+    return { type: 'VOICE_HELP' };
   }
 
   // 19. Otherwise treat longer natural sentences as conversational Scene Follow-up Question

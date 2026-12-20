@@ -824,30 +824,52 @@ export function App() {
   // Trigger hands-free / Push-to-Talk voice command safely
   const handleVoiceCommand = useCallback(async () => {
     const lang = SettingsStore.get('language') || 'hi';
-    if (!SettingsStore.get('voiceCommandsEnabled')) return;
+    if (!SettingsStore.get('voiceCommandsEnabled')) {
+      SpeechEngine.speak('Voice commands are disabled in Settings.', 'HIGH');
+      return;
+    }
+
+    // Second tap while actively recording stops early and lets active listener transcribe
+    if (VoiceCommandEngine.isListening()) {
+      VoiceCommandEngine.finishEarly();
+      return;
+    }
 
     const wasActive = scanningState === 'ACTIVE';
     if (wasActive) {
       VisionPipeline.stop();
     }
 
-    const result = await VoiceCommandEngine.listenForCommand(lang);
     let stayPaused = false;
-
-    if (!result || !result.transcript) {
-      SpeechEngine.speak(getPhrase(lang, 'voice_unavailable'), 'HIGH');
-    } else {
-      const intent = parseVoiceCommand(result.transcript);
-      if (!intent) {
-        SpeechEngine.speak(getPhrase(lang, 'command_not_understood'), 'HIGH');
-      } else {
-        const outcome = await executeVoiceIntent(intent);
-        stayPaused = outcome === 'PAUSE';
+    try {
+      const result = await VoiceCommandEngine.listenForCommand(lang);
+      if (result.status === 'CANCELLED') {
+        return;
       }
-    }
 
-    if (wasActive && !stayPaused) {
-      VisionPipeline.start();
+      if (result.status === 'PERMISSION_DENIED') {
+        SpeechEngine.speak(getPhrase(lang, 'microphone_denied'), 'HIGH');
+      } else if (result.status === 'NO_SPEECH') {
+        SpeechEngine.speak(getPhrase(lang, 'voice_no_speech'), 'HIGH');
+      } else if (result.status !== 'OK' || !result.transcript) {
+        SpeechEngine.speak(getPhrase(lang, 'voice_unavailable'), 'HIGH');
+      } else {
+        SpeechEngine.logEntry(`🎙️ "${result.transcript}"`, 'BACKGROUND');
+        const intent = parseVoiceCommand(result.transcript);
+        if (!intent) {
+          SpeechEngine.speak(getPhrase(lang, 'command_not_understood'), 'HIGH');
+        } else {
+          const outcome = await executeVoiceIntent(intent);
+          stayPaused = outcome === 'PAUSE';
+        }
+      }
+    } catch (err) {
+      console.error('[App] Voice command error:', err);
+      SpeechEngine.speak(getPhrase(lang, 'voice_unavailable'), 'HIGH');
+    } finally {
+      if (wasActive && !stayPaused) {
+        VisionPipeline.start();
+      }
     }
   }, [executeVoiceIntent, scanningState]);
 
@@ -858,6 +880,24 @@ export function App() {
       void handleVoiceCommand();
     });
   }, [unlocked, handleVoiceCommand]);
+
+  // Keyboard shortcuts for desktop/screen-reader accessibility (Enter/Space=Scan, V=Voice, Esc=Close)
+  useEffect(() => {
+    if (!unlocked || !safetyBriefingSeen || settingsOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+      if (e.key === 'v' || e.key === 'V') {
+        e.preventDefault();
+        void handleVoiceCommand();
+      } else if ((e.key === 'Enter' || e.key === ' ') && tag !== 'BUTTON') {
+        e.preventDefault();
+        toggleScanning();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [unlocked, safetyBriefingSeen, settingsOpen, handleVoiceCommand, toggleScanning]);
 
   // Handle blind-first touch gestures
   const handleGesture = useCallback(

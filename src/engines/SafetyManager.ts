@@ -6,6 +6,7 @@
 
 import { SpeechEngine } from './SpeechEngine';
 import { SettingsStore } from './SettingsStore';
+import { VoiceCommandEngine } from './VoiceCommandEngine';
 import { getPhrase } from '../i18n/IndicTranslations';
 
 /** How long (ms) with zero detections before warning */
@@ -96,7 +97,7 @@ class SafetyManagerImpl {
 
   /** Run periodic safety checks */
   private runChecks(): void {
-    if (this.isEmergencyPaused) return;
+    if (this.isEmergencyPaused || VoiceCommandEngine.isListening()) return;
 
     const now = Date.now();
 

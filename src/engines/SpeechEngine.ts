@@ -57,6 +57,11 @@ class SpeechEngineImpl {
     return [...this.alertLog];
   }
 
+  /** Record non-spoken event (e.g. recognized voice command transcript) to HUD log */
+  logEntry(message: string, proximityBand: 'CRITICAL' | 'WARNING' | 'BACKGROUND' = 'BACKGROUND'): void {
+    this.addToLog({ message, proximityBand, timestamp: Date.now() });
+  }
+
   /** Check if currently speaking */
   isSpeaking(): boolean {
     return this.speaking;
